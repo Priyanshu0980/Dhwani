@@ -1,1 +1,1 @@
-"""Shared utilities for the Shaanti Nivas Discord bot."""
+"""Shared utilities for the Dhwani Discord bot."""

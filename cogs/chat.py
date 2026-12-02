@@ -1,4 +1,4 @@
-"""Conversational LLM chatbot cog for Dhwani with /activate, /disable, emojis, stickers & rare Tenor GIFs."""
+"""Conversational LLM chatbot cog for Dhwani with per-user SQLite memory & proactive pings."""
 
 from __future__ import annotations
 
@@ -7,16 +7,17 @@ import logging
 import os
 import random
 import re
+import time
 from collections import defaultdict, deque
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import aiohttp
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
-from utils.embeds import error_embed, neutral_embed, success_embed
+from utils.embeds import send_error, send_neutral, send_success
 from utils.llm import (
     ChatMessage,
     LLMClient,
@@ -25,19 +26,23 @@ from utils.llm import (
     LLMTimeoutError,
     create_llm_client_from_env,
 )
-from utils.permissions import is_bot_admin
+from utils.permissions import is_bot_admin, is_server_admin_or_owner
 
 if TYPE_CHECKING:
-    from main import ShaantiNivasBot
+    from main import DhwaniBot
 
 logger = logging.getLogger("dhwani.chat")
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PERSONA_FALLBACK = (
-    "You are Dhwani, a 21-year-old girl who hangs out on Discord. "
-    "Keep replies short, natural, and conversational (1-2 sentences)."
+    "you're dhwani, a 21-year-old girl hanging out on discord. "
+    "keep replies casual, natural, and 1-2 short sentences max."
 )
 REACTION_EMOJIS: tuple[str, ...] = ("😂", "🔥", "✨", "👀", "💀", "🙌", "❤️")
+
+PROACTIVE_QUIET_SECONDS = 2 * 3600  # 2 hours quiet before proactive ping
+BOT_AFK_QUIET_SECONDS = 3 * 3600    # 3 hours quiet before simulated AFK break
+PROACTIVE_COOLDOWN_SECONDS = 4 * 3600  # 4-hour cooldown per guild
 
 
 def _positive_env_int(name: str, default: int) -> int:
@@ -72,9 +77,9 @@ def _split_for_discord(text: str, limit: int = 1950) -> list[str]:
 
 
 class ChatCog(commands.Cog, name="Chat"):
-    """Dhwani's multi-server AI chatbot with /activate, /disable, and expressive media."""
+    """Dhwani's realistic AI chatbot with rolling memory, user facts, and proactive pings."""
 
-    def __init__(self, bot: ShaantiNivasBot) -> None:
+    def __init__(self, bot: DhwaniBot) -> None:
         self.bot = bot
         self._llm: LLMClient | None = None
         self._llm_init_error: str | None = None
@@ -94,7 +99,7 @@ class ChatCog(commands.Cog, name="Chat"):
         self._persona_cache: tuple[float, str] | None = None
         self._load_persona()
 
-        self._memory_limit = _positive_env_int("AI_MEMORY_LIMIT", 10)
+        self._memory_limit = _positive_env_int("AI_MEMORY_LIMIT", 12)
         self._max_response_tokens = _positive_env_int("AI_MAX_TOKENS", 250)
         self._memories: dict[tuple[int, int], deque[ChatMessage]] = defaultdict(
             lambda: deque(maxlen=self._memory_limit)
@@ -102,6 +107,22 @@ class ChatCog(commands.Cog, name="Chat"):
         self._channel_locks: dict[tuple[int, int], asyncio.Lock] = defaultdict(
             asyncio.Lock
         )
+        self._last_channel_activity: dict[tuple[int, int], float] = {}
+        self._bot_is_afk: bool = False
+        self._bg_tasks: set[asyncio.Task[None]] = set()
+
+    async def cog_load(self) -> None:
+        now = time.time()
+        for guild_id, channel_id in await self.bot.db.get_all_chat_channels():
+            self._last_channel_activity.setdefault((guild_id, channel_id), now)
+        if not self.proactive_and_afk_loop.is_running():
+            self.proactive_and_afk_loop.start()
+
+    async def cog_unload(self) -> None:
+        if self.proactive_and_afk_loop.is_running():
+            self.proactive_and_afk_loop.cancel()
+        for task in list(self._bg_tasks):
+            task.cancel()
 
     @staticmethod
     def _resolve_persona_path() -> Path:
@@ -146,22 +167,9 @@ class ChatCog(commands.Cog, name="Chat"):
         return text
 
     async def _is_command_message(self, message: discord.Message) -> bool:
-        """Avoid triggering AI chat on built-in prefix commands or ?<perk> toggles."""
+        """Avoid triggering AI chat on valid prefix commands."""
         ctx = await self.bot.get_context(message)
-        if ctx.valid:
-            return True
-
-        if message.guild is None:
-            return False
-        prefixes = await self.bot.db.get_prefixes(message.guild.id)
-        matched = next((p for p in prefixes if message.content.startswith(p)), None)
-        if matched is None:
-            return False
-        remainder = message.content[len(matched) :].strip()
-        if not remainder:
-            return False
-        alias = remainder.split()[0].lower()
-        return (await self.bot.db.get_perk_role(message.guild.id, alias)) is not None
+        return bool(ctx.valid)
 
     async def _should_respond(self, message: discord.Message) -> bool:
         if message.author.bot or message.guild is None:
@@ -203,7 +211,7 @@ class ChatCog(commands.Cog, name="Chat"):
             content = f"[Shared attachment(s): {names}]"
         return content or "Hey!"
 
-    def _build_system_prompt(self, message: discord.Message) -> str:
+    async def _build_system_prompt(self, message: discord.Message) -> str:
         guild = message.guild
         server_name = guild.name if guild else "this Discord server"
         channel_name = getattr(message.channel, "name", "chat")
@@ -220,16 +228,67 @@ class ChatCog(commands.Cog, name="Chat"):
             display_name = message.author.display_name
             roles_text = "Member"
 
+        facts: list[str] = []
+        if guild is not None:
+            facts = await self.bot.db.get_user_facts(guild.id, message.author.id)
+
+        facts_block = (
+            "\n- Things you remember about this user: " + "; ".join(facts)
+            if facts
+            else ""
+        )
+
         persona = self._load_persona()
         return (
             f"{persona}\n\n"
             "Live Discord context:\n"
             f'- Current Discord server: "{server_name}"\n'
             f"- Current channel: #{channel_name}\n"
-            f"- Speaker: {display_name} (roles: {roles_text})\n"
+            f"- Speaker: {display_name} (roles: {roles_text}){facts_block}\n"
             "- History messages are formatted as [DisplayName]: message so you know who is talking.\n"
             "- Never invent private channels, hidden info, or permissions you cannot see."
         )
+
+    async def _extract_and_save_fact(
+        self,
+        guild_id: int,
+        user_id: int,
+        speaker_name: str,
+        user_text: str,
+        existing_facts: list[str],
+    ) -> None:
+        """Background task to extract a concise personal fact without blocking replies."""
+        if self._llm is None or len(user_text.strip()) < 8:
+            return
+
+        existing_summary = "; ".join(existing_facts) if existing_facts else "None"
+        extraction_system = (
+            "You extract short, durable personal facts about a Discord user from a single chat message "
+            "(such as their name/nickname, favorite artist/music, games they play, hobbies, or running jokes). "
+            "If the message reveals a clear, new, lasting fact not already in existing facts, reply with ONLY "
+            "one concise phrase under 12 words (no quotes, no prefix). Otherwise reply with exactly: NONE"
+        )
+        prompt_msg = ChatMessage(
+            role="user",
+            content=(
+                f"Existing facts for {speaker_name}: {existing_summary}\n"
+                f"Message: {user_text}"
+            ),
+        )
+        try:
+            result = await self._llm.generate(
+                system_prompt=extraction_system,
+                messages=[prompt_msg],
+                max_tokens=40,
+            )
+        except Exception:
+            logger.debug("Background fact extraction skipped due to LLM error.", exc_info=True)
+            return
+
+        clean = result.strip().strip('"').strip("'")
+        if not clean or clean.upper().startswith("NONE") or len(clean) > 100:
+            return
+        await self.bot.db.add_user_fact(guild_id, user_id, clean)
 
     @staticmethod
     def _pick_matching_sticker(
@@ -239,7 +298,9 @@ class ChatCog(commands.Cog, name="Chat"):
         if not available:
             return None
 
-        combined_words = set(re.findall(r"[a-z0-9]+", f"{user_text} {reply_text}".lower()))
+        combined_words = set(
+            re.findall(r"[a-z0-9]+", f"{user_text} {reply_text}".lower())
+        )
         for sticker in available:
             sticker_words = set(re.findall(r"[a-z0-9]+", sticker.name.lower()))
             if sticker_words & combined_words:
@@ -305,8 +366,147 @@ class ChatCog(commands.Cog, name="Chat"):
             except discord.HTTPException:
                 pass
 
+    def _is_any_guild_playing_music(self) -> bool:
+        return any(
+            isinstance(g.voice_client, discord.VoiceClient)
+            and g.voice_client.is_playing()
+            for g in self.bot.guilds
+        )
+
+    async def _exit_bot_afk_if_needed(self) -> None:
+        if not self._bot_is_afk:
+            return
+        self._bot_is_afk = False
+        if not self._is_any_guild_playing_music():
+            try:
+                await self.bot.set_default_presence()
+            except discord.HTTPException:
+                pass
+
     # ------------------------------------------------------------------
-    # Channel Activation Hybrid Commands (/activate, /disable)
+    # Background AFK & Proactive Online Pings
+    # ------------------------------------------------------------------
+
+    @tasks.loop(minutes=5)
+    async def proactive_and_afk_loop(self) -> None:
+        now = time.time()
+        all_channels = await self.bot.db.get_all_chat_channels()
+        if not all_channels:
+            return
+
+        # 1. Check if all activated channels have been quiet for 3+ hours -> simulated AFK.
+        if self._last_channel_activity:
+            most_recent = max(self._last_channel_activity.values())
+            if now - most_recent >= BOT_AFK_QUIET_SECONDS and not self._bot_is_afk:
+                self._bot_is_afk = True
+                if not self._is_any_guild_playing_music():
+                    try:
+                        await self.bot.change_presence(
+                            status=discord.Status.idle,
+                            activity=discord.Activity(
+                                type=discord.ActivityType.watching,
+                                name="Taking a break | AFK",
+                            ),
+                        )
+                    except discord.HTTPException:
+                        pass
+
+        # 2. Check per-guild proactive pings (2+ hours quiet + strict 4-hour cooldown).
+        by_guild: dict[int, list[int]] = defaultdict(list)
+        for gid, cid in all_channels:
+            by_guild[gid].append(cid)
+
+        for guild_id, channel_ids in by_guild.items():
+            if not await self.bot.db.is_proactive_enabled(guild_id):
+                continue
+            last_proactive = await self.bot.db.get_last_proactive_at(guild_id)
+            if now - last_proactive < PROACTIVE_COOLDOWN_SECONDS:
+                continue
+
+            guild = self.bot.get_guild(guild_id)
+            if guild is None:
+                continue
+
+            quiet_channels: list[discord.TextChannel] = []
+            for cid in channel_ids:
+                last_msg_ts = self._last_channel_activity.get((guild_id, cid), now)
+                if now - last_msg_ts >= PROACTIVE_QUIET_SECONDS:
+                    ch = guild.get_channel(cid)
+                    if isinstance(ch, discord.TextChannel):
+                        perms = ch.permissions_for(guild.me)
+                        if perms.view_channel and perms.send_messages:
+                            quiet_channels.append(ch)
+
+            if not quiet_channels:
+                continue
+
+            target_channel = random.choice(quiet_channels)
+            afk_ids = await self.bot.db.get_afk_user_ids(guild_id)
+            eligible = [
+                m
+                for m in guild.members
+                if not m.bot
+                and m.status == discord.Status.online
+                and m.id not in afk_ids
+                and target_channel.permissions_for(m).view_channel
+                and target_channel.permissions_for(m).send_messages
+            ]
+            if not eligible:
+                continue
+
+            chosen_member = random.choice(eligible)
+            facts = await self.bot.db.get_user_facts(guild_id, chosen_member.id)
+            starter = await self._generate_proactive_message(
+                guild.name, chosen_member, facts
+            )
+            if not starter:
+                continue
+
+            try:
+                await target_channel.send(f"{chosen_member.mention} {starter}")
+                ts_int = int(now)
+                await self.bot.db.set_last_proactive_at(guild_id, ts_int)
+                self._last_channel_activity[(guild_id, target_channel.id)] = now
+                await self._exit_bot_afk_if_needed()
+            except discord.HTTPException:
+                pass
+
+    @proactive_and_afk_loop.before_loop
+    async def _before_proactive_loop(self) -> None:
+        await self.bot.wait_until_ready()
+
+    async def _generate_proactive_message(
+        self, server_name: str, member: discord.Member, facts: list[str]
+    ) -> str | None:
+        if self._llm is None:
+            return random.choice(
+                (
+                    "dead chat fr, what are u up to rn?",
+                    "lowkey bored, save me from this silence 😭",
+                    "yo what's the scene today?",
+                )
+            )
+        persona = self._load_persona()
+        fact_hint = f" Known facts about them: {'; '.join(facts)}." if facts else ""
+        sys_prompt = (
+            f"{persona}\n\n"
+            f'You are in the "{server_name}" Discord server and the chat has been quiet for a couple hours. '
+            f"Write ONE super short, casual conversation starter (under 15 words) addressed to {member.display_name}.{fact_hint} "
+            "Do NOT include their @mention yourself (it will be prepended)."
+        )
+        try:
+            text = await self._llm.generate(
+                system_prompt=sys_prompt,
+                messages=[ChatMessage(role="user", content="Say hi to wake up the chat.")],
+                max_tokens=60,
+            )
+            return text.strip()
+        except Exception:
+            logger.debug("Proactive starter LLM generation failed.", exc_info=True)
+            return "dead chat fr, what are u up to rn?"
+
+    # ------------------------------------------------------------------
+    # Channel Activation & Proactive Toggle Hybrid Commands
     # ------------------------------------------------------------------
 
     @commands.hybrid_command(
@@ -319,44 +519,42 @@ class ChatCog(commands.Cog, name="Chat"):
     )
     async def activate_channel(
         self,
-        ctx: commands.Context[ShaantiNivasBot],
+        ctx: commands.Context[DhwaniBot],
         channel: discord.TextChannel | None = None,
     ) -> None:
         if ctx.guild is None:
             return
-        if not await is_bot_admin(self.bot, ctx.guild, ctx.author):
-            await ctx.send(
-                embed=error_embed(
-                    "Permission Denied",
-                    "Only the **Server Owner**, **Bot Admins**, or the **Bot Owner** can activate chat channels.",
-                )
+        if not (
+            is_server_admin_or_owner(ctx.guild, ctx.author)
+            or await is_bot_admin(self.bot, ctx.guild, ctx.author)
+        ):
+            await send_error(
+                ctx,
+                "Permission Denied",
+                "Only **Server Admins**, **Bot Admins**, or the **Server Owner** can activate chat channels.",
             )
             return
 
         target = channel or ctx.channel
         if not isinstance(target, discord.TextChannel):
-            await ctx.send(
-                embed=error_embed(
-                    "Invalid Channel",
-                    "Please specify a standard server text channel.",
-                )
+            await send_error(
+                ctx, "Invalid Channel", "Please specify a standard server text channel."
             )
             return
 
         added = await self.bot.db.add_chat_channel(ctx.guild.id, target.id)
+        self._last_channel_activity[(ctx.guild.id, target.id)] = time.time()
         if added:
-            await ctx.send(
-                embed=success_embed(
-                    "Chat Channel Activated",
-                    f"Dhwani will now reply naturally in {target.mention} without needing an `@mention`.",
-                )
+            await send_success(
+                ctx,
+                "Chat Channel Activated",
+                f"Dhwani will now reply naturally in {target.mention} without needing an `@mention`.",
             )
         else:
-            await ctx.send(
-                embed=neutral_embed(
-                    "Already Activated",
-                    f"Dhwani is already active in {target.mention}.",
-                )
+            await send_neutral(
+                ctx,
+                "Already Activated",
+                f"Dhwani is already active in {target.mention}.",
             )
 
     @commands.hybrid_command(
@@ -369,44 +567,81 @@ class ChatCog(commands.Cog, name="Chat"):
     )
     async def disable_channel(
         self,
-        ctx: commands.Context[ShaantiNivasBot],
+        ctx: commands.Context[DhwaniBot],
         channel: discord.TextChannel | None = None,
     ) -> None:
         if ctx.guild is None:
             return
-        if not await is_bot_admin(self.bot, ctx.guild, ctx.author):
-            await ctx.send(
-                embed=error_embed(
-                    "Permission Denied",
-                    "Only the **Server Owner**, **Bot Admins**, or the **Bot Owner** can disable chat channels.",
-                )
+        if not (
+            is_server_admin_or_owner(ctx.guild, ctx.author)
+            or await is_bot_admin(self.bot, ctx.guild, ctx.author)
+        ):
+            await send_error(
+                ctx,
+                "Permission Denied",
+                "Only **Server Admins**, **Bot Admins**, or the **Server Owner** can disable chat channels.",
             )
             return
 
         target = channel or ctx.channel
         if not isinstance(target, discord.TextChannel):
-            await ctx.send(
-                embed=error_embed(
-                    "Invalid Channel",
-                    "Please specify a standard server text channel.",
-                )
+            await send_error(
+                ctx, "Invalid Channel", "Please specify a standard server text channel."
             )
             return
 
         removed = await self.bot.db.remove_chat_channel(ctx.guild.id, target.id)
+        self._last_channel_activity.pop((ctx.guild.id, target.id), None)
         if removed:
-            await ctx.send(
-                embed=neutral_embed(
-                    "Chat Channel Disabled",
-                    f"Dhwani will stop auto-replying in {target.mention}. Tagging or replying to her still works!",
-                )
+            await send_neutral(
+                ctx,
+                "Chat Channel Disabled",
+                f"Dhwani will stop auto-replying in {target.mention}. Tagging or replying to her still works!",
             )
         else:
-            await ctx.send(
-                embed=error_embed(
-                    "Not Activated",
-                    f"{target.mention} was not an activated chat channel.",
-                )
+            await send_error(
+                ctx,
+                "Not Activated",
+                f"{target.mention} was not an activated chat channel.",
+            )
+
+    @commands.hybrid_command(
+        name="proactive",
+        description="Toggle Dhwani's proactive online pings in quiet activated channels (on/off).",
+    )
+    @commands.guild_only()
+    @app_commands.describe(mode="Turn proactive pings 'on' or 'off'.")
+    async def proactive_cmd(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        mode: Literal["on", "off"],
+    ) -> None:
+        if ctx.guild is None:
+            return
+        if not (
+            is_server_admin_or_owner(ctx.guild, ctx.author)
+            or await is_bot_admin(self.bot, ctx.guild, ctx.author)
+        ):
+            await send_error(
+                ctx,
+                "Permission Denied",
+                "Only **Server Admins**, **Bot Admins**, or the **Server Owner** can toggle proactive pings.",
+            )
+            return
+
+        enabled = mode.lower() == "on"
+        await self.bot.db.set_proactive_enabled(ctx.guild.id, enabled)
+        if enabled:
+            await send_success(
+                ctx,
+                "Proactive Mode Enabled",
+                "If an activated chat channel is quiet for 2+ hours, Dhwani may occasionally ping a random online member (4-hour cooldown).",
+            )
+        else:
+            await send_neutral(
+                ctx,
+                "Proactive Mode Disabled",
+                "Dhwani will no longer proactively ping members when chat goes quiet.",
             )
 
     # ------------------------------------------------------------------
@@ -416,16 +651,22 @@ class ChatCog(commands.Cog, name="Chat"):
     @commands.Cog.listener("on_message")
     async def handle_ai_chat(self, message: discord.Message) -> None:
         """Listen for mentions, replies, or activated channels and reply as Dhwani."""
+        if not message.author.bot and message.guild is not None:
+            if await self.bot.db.is_chat_channel(message.guild.id, message.channel.id):
+                self._last_channel_activity[(message.guild.id, message.channel.id)] = time.time()
+                await self._exit_bot_afk_if_needed()
+
         if not await self._should_respond(message) or message.guild is None:
             return
 
+        await self._exit_bot_afk_if_needed()
+
         if self._llm is None:
-            await message.reply(
-                embed=error_embed(
-                    "AI Chat Not Configured",
-                    f"Dhwani's AI provider isn't configured yet ({self._llm_init_error or 'missing API key'}).",
-                ),
-                mention_author=False,
+            await send_error(
+                message,
+                "AI Chat Not Configured",
+                f"Dhwani's AI provider isn't configured yet ({self._llm_init_error or 'missing API key'}).",
+                reply=True,
             )
             return
 
@@ -443,7 +684,7 @@ class ChatCog(commands.Cog, name="Chat"):
         async with lock:
             history = self._memories[memory_key]
             history.append(ChatMessage(role="user", content=formatted_user_msg))
-            system_prompt = self._build_system_prompt(message)
+            system_prompt = await self._build_system_prompt(message)
 
             try:
                 async with message.channel.typing():
@@ -459,7 +700,7 @@ class ChatCog(commands.Cog, name="Chat"):
                     message.channel.id,
                 )
                 await message.reply(
-                    "Wait, my brain lagged for a sec—say that again?",
+                    "wait my brain lagged for a sec—say that again?",
                     mention_author=False,
                 )
                 return
@@ -470,7 +711,7 @@ class ChatCog(commands.Cog, name="Chat"):
                     message.channel.id,
                 )
                 await message.reply(
-                    "Oof, something glitched on my end—check the console logs or try again in a bit.",
+                    "oof something glitched on my end—check the logs or try again in a sec",
                     mention_author=False,
                 )
                 return
@@ -481,12 +722,28 @@ class ChatCog(commands.Cog, name="Chat"):
                     message.channel.id,
                 )
                 await message.reply(
-                    "Oof, something glitched on my end—check the console logs or try again in a bit.",
+                    "oof something glitched on my end—check the logs or try again in a sec",
                     mention_author=False,
                 )
                 return
 
             history.append(ChatMessage(role="assistant", content=reply_text))
+
+        # Extract & save durable user facts asynchronously without slowing down the reply.
+        existing_facts = await self.bot.db.get_user_facts(
+            message.guild.id, message.author.id
+        )
+        fact_task = asyncio.create_task(
+            self._extract_and_save_fact(
+                message.guild.id,
+                message.author.id,
+                speaker_name,
+                cleaned,
+                existing_facts,
+            )
+        )
+        self._bg_tasks.add(fact_task)
+        fact_task.add_done_callback(self._bg_tasks.discard)
 
         chunks = _split_for_discord(reply_text)
         sticker = self._pick_matching_sticker(message.guild, cleaned, reply_text)
@@ -497,7 +754,6 @@ class ChatCog(commands.Cog, name="Chat"):
                 reply_kwargs["stickers"] = [sticker]
             await message.reply(chunks[0], **reply_kwargs)  # type: ignore[arg-type]
         except discord.HTTPException:
-            # Retry without sticker if sticker sending failed in this channel.
             try:
                 await message.reply(chunks[0], mention_author=False)
             except discord.HTTPException:
@@ -516,7 +772,6 @@ class ChatCog(commands.Cog, name="Chat"):
 
         await self._maybe_add_reaction(message, cleaned)
 
-        # Very rarely send a verified Tenor GIF if TENOR_API_KEY is configured.
         wants_gif = "gif" in cleaned.lower()
         if self._tenor_api_key and (wants_gif or random.random() < 0.05):
             gif_url = await self._fetch_rare_tenor_gif(cleaned)
@@ -527,6 +782,6 @@ class ChatCog(commands.Cog, name="Chat"):
                     pass
 
 
-async def setup(bot: ShaantiNivasBot) -> None:
+async def setup(bot: DhwaniBot) -> None:
     """Register the ChatCog with the bot."""
     await bot.add_cog(ChatCog(bot))

@@ -22,14 +22,15 @@ from spotipy.oauth2 import SpotifyClientCredentials
 
 from utils.embeds import (
     COLOR_INFO,
-    error_embed,
-    info_embed,
-    neutral_embed,
-    success_embed,
+    send_card,
+    send_error,
+    send_info,
+    send_neutral,
+    send_success,
 )
 
 if TYPE_CHECKING:
-    from main import ShaantiNivasBot
+    from main import DhwaniBot
 
 logger = logging.getLogger("dhwani.music")
 
@@ -121,35 +122,38 @@ def _format_duration(seconds: int | None) -> str:
     return f"{minutes}:{secs:02d}"
 
 
-def _build_now_playing_embed(track: Track) -> discord.Embed:
-    embed = discord.Embed(
-        title="Now Playing",
-        description=(
-            f"[{track.title}]({track.webpage_url})"
-            if track.webpage_url
-            else f"**{track.title}**"
-        ),
-        color=discord.Color(COLOR_INFO),
-    )
-    if track.artist:
-        embed.add_field(name="Artist", value=track.artist, inline=True)
-    embed.add_field(
-        name="Duration", value=_format_duration(track.duration), inline=True
+async def _send_now_playing_card(
+    channel: discord.abc.Messageable, track: Track
+) -> None:
+    title_line = (
+        f"[{track.title}]({track.webpage_url})"
+        if track.webpage_url
+        else f"**{track.title}**"
     )
     source_label = (
         "Spotify (via YouTube)" if track.source == "Spotify" else "YouTube"
     )
-    embed.add_field(name="Source", value=source_label, inline=True)
-    embed.set_footer(text=f"Dhwani • Requested by {track.requester_name}")
-    if track.thumbnail:
-        embed.set_thumbnail(url=track.thumbnail)
-    return embed
+    fields: list[tuple[str, str]] = []
+    if track.artist:
+        fields.append(("Artist", track.artist))
+    fields.append(("Duration", _format_duration(track.duration)))
+    fields.append(("Source", source_label))
+
+    await send_card(
+        channel,
+        title="Now Playing",
+        description=title_line,
+        color=COLOR_INFO,
+        fields=fields,
+        footer=f"Dhwani • Requested by {track.requester_name}",
+        thumbnail_url=track.thumbnail,
+    )
 
 
 class MusicCog(commands.Cog, name="Music"):
     """Multi-server voice-channel music player supporting YouTube, Spotify, ?join, and ?247."""
 
-    def __init__(self, bot: ShaantiNivasBot) -> None:
+    def __init__(self, bot: DhwaniBot) -> None:
         self.bot = bot
         self.states: dict[int, GuildMusicState] = {}
         self._spotify_client: spotipy.Spotify | None = None
@@ -259,12 +263,11 @@ class MusicCog(commands.Cog, name="Music"):
                 channel = guild.get_channel(state.text_channel_id)
                 if isinstance(channel, discord.abc.Messageable):
                     try:
-                        await channel.send(
-                            embed=neutral_embed(
-                                "Disconnected",
-                                f"Dhwani left the voice channel after {timeout // 60} minutes of inactivity.",
-                                footer="Dhwani • Music Player",
-                            )
+                        await send_neutral(
+                            channel,
+                            "Disconnected",
+                            f"Dhwani left the voice channel after {timeout // 60} minutes of inactivity.",
+                            footer="Dhwani • Music Player",
                         )
                     except discord.HTTPException:
                         pass
@@ -421,6 +424,32 @@ class MusicCog(commands.Cog, name="Music"):
             raise MusicError("No playable tracks were found in that Spotify link.")
         return tracks
 
+    async def _search_spotify_track(
+        self, query: str, requester: discord.abc.User
+    ) -> list[Track]:
+        """Search Spotify for a track by text query and return metadata for YouTube playback."""
+        sp = self._get_spotify()
+
+        def _search() -> list[Track]:
+            res = sp.search(q=query, type="track", limit=1)
+            items = ((res or {}).get("tracks") or {}).get("items") or []
+            if not items:
+                return []
+            return [self._spotify_item_to_track(items[0], requester)]
+
+        try:
+            tracks = await asyncio.wait_for(asyncio.to_thread(_search), timeout=15.0)
+        except asyncio.TimeoutError as exc:
+            logger.exception("Spotify search timed out.")
+            raise MusicError("Spotify search timed out.") from exc
+        except SpotifyException as exc:
+            logger.exception("Spotify search error.")
+            raise MusicError(f"Spotify API error: {exc.msg}") from exc
+
+        if not tracks:
+            raise MusicError(f"No Spotify tracks matched **{query}**.")
+        return tracks
+
     @staticmethod
     def _spotify_item_to_track(
         item: dict[str, Any],
@@ -505,23 +534,22 @@ class MusicCog(commands.Cog, name="Music"):
         ]
 
     async def _ensure_voice(
-        self, ctx: commands.Context[ShaantiNivasBot]
+        self, ctx: commands.Context[DhwaniBot]
     ) -> discord.VoiceClient | None:
         guild = ctx.guild
         if guild is None or not isinstance(ctx.author, discord.Member):
-            await ctx.send(
-                embed=error_embed("Server Only", "This command can only be used inside a server.")
+            await send_error(
+                ctx, "Server Only", "This command can only be used inside a server."
             )
             return None
 
         voice_state = ctx.author.voice
         if voice_state is None or voice_state.channel is None:
-            await ctx.send(
-                embed=error_embed(
-                    "Not in Voice Channel",
-                    "Join a voice channel first so Dhwani knows where to connect.",
-                    footer="Dhwani • Music Player",
-                )
+            await send_error(
+                ctx,
+                "Not in Voice Channel",
+                "Join a voice channel first so Dhwani knows where to connect.",
+                footer="Dhwani • Music Player",
             )
             return None
 
@@ -530,24 +558,22 @@ class MusicCog(commands.Cog, name="Music"):
 
         if isinstance(existing_vc, discord.VoiceClient) and existing_vc.is_connected():
             if existing_vc.channel != target_channel:
-                await ctx.send(
-                    embed=error_embed(
-                        "Already Connected",
-                        f"Dhwani is already in {existing_vc.channel.mention}. Join her there or run `/stop` first.",
-                        footer="Dhwani • Music Player",
-                    )
+                await send_error(
+                    ctx,
+                    "Already Connected",
+                    f"Dhwani is already in {existing_vc.channel.mention}. Join her there or run `/stop` first.",
+                    footer="Dhwani • Music Player",
                 )
                 return None
             return existing_vc
 
         perms = target_channel.permissions_for(guild.me)
         if not perms.connect or not perms.speak:
-            await ctx.send(
-                embed=error_embed(
-                    "Missing Voice Permissions",
-                    f"Dhwani needs **Connect** and **Speak** permissions in {target_channel.mention}.",
-                    footer="Dhwani • Music Player",
-                )
+            await send_error(
+                ctx,
+                "Missing Voice Permissions",
+                f"Dhwani needs **Connect** and **Speak** permissions in {target_channel.mention}.",
+                footer="Dhwani • Music Player",
             )
             return None
 
@@ -555,12 +581,11 @@ class MusicCog(commands.Cog, name="Music"):
             return await target_channel.connect(self_deaf=True)
         except (discord.ClientException, discord.HTTPException, asyncio.TimeoutError) as exc:
             logger.exception("Failed to connect to voice channel %s.", target_channel.id)
-            await ctx.send(
-                embed=error_embed(
-                    "Voice Connection Failed",
-                    f"Could not connect to {target_channel.mention}: {exc}",
-                    footer="Dhwani • Music Player",
-                )
+            await send_error(
+                ctx,
+                "Voice Connection Failed",
+                f"Could not connect to {target_channel.mention}: {exc}",
+                footer="Dhwani • Music Player",
             )
             return None
 
@@ -574,15 +599,21 @@ class MusicCog(commands.Cog, name="Music"):
 
         if shutil.which("ffmpeg") is None:
             state = self._get_state(guild_id)
-            await self._send_to_text_channel(
-                guild,
-                state,
-                error_embed(
-                    "FFmpeg Not Installed",
-                    "FFmpeg was not found on the host system, so audio cannot play.",
-                    footer="Dhwani • Music Player",
-                ),
+            channel = (
+                guild.get_channel(state.text_channel_id)
+                if state.text_channel_id
+                else None
             )
+            if isinstance(channel, discord.abc.Messageable):
+                try:
+                    await send_error(
+                        channel,
+                        "FFmpeg Not Installed",
+                        "FFmpeg was not found on the host system, so audio cannot play.",
+                        footer="Dhwani • Music Player",
+                    )
+                except discord.HTTPException:
+                    pass
             return
 
         state = self._get_state(guild_id)
@@ -603,15 +634,21 @@ class MusicCog(commands.Cog, name="Music"):
                         guild_id,
                         exc,
                     )
-                    await self._send_to_text_channel(
-                        guild,
-                        state,
-                        error_embed(
-                            "Skipped Unplayable Track",
-                            f"Could not play **{next_track.title}**: {exc}",
-                            footer="Dhwani • Music Player",
-                        ),
+                    channel = (
+                        guild.get_channel(state.text_channel_id)
+                        if state.text_channel_id
+                        else None
                     )
+                    if isinstance(channel, discord.abc.Messageable):
+                        try:
+                            await send_error(
+                                channel,
+                                "Skipped Unplayable Track",
+                                f"Could not play **{next_track.title}**: {exc}",
+                                footer="Dhwani • Music Player",
+                            )
+                        except discord.HTTPException:
+                            pass
                     continue
 
                 before_opts = FFMPEG_BEFORE_OPTIONS
@@ -628,15 +665,21 @@ class MusicCog(commands.Cog, name="Music"):
                     )
                 except Exception as exc:
                     logger.exception("Dhwani FFmpeg initialization failed in guild %s.", guild_id)
-                    await self._send_to_text_channel(
-                        guild,
-                        state,
-                        error_embed(
-                            "Audio Playback Error",
-                            f"FFmpeg could not start playback: {exc}",
-                            footer="Dhwani • Music Player",
-                        ),
+                    channel = (
+                        guild.get_channel(state.text_channel_id)
+                        if state.text_channel_id
+                        else None
                     )
+                    if isinstance(channel, discord.abc.Messageable):
+                        try:
+                            await send_error(
+                                channel,
+                                "Audio Playback Error",
+                                f"FFmpeg could not start playback: {exc}",
+                                footer="Dhwani • Music Player",
+                            )
+                        except discord.HTTPException:
+                            pass
                     state.current = None
                     await self._sync_presence(None)
                     await self._schedule_inactivity_disconnect(guild_id)
@@ -671,9 +714,13 @@ class MusicCog(commands.Cog, name="Music"):
                 )
                 vc.play(audio_source, after=_after_playback)
                 await self._sync_presence(resolved_track)
-                await self._send_to_text_channel(
-                    guild, state, _build_now_playing_embed(resolved_track)
-                )
+                if state.text_channel_id:
+                    channel = guild.get_channel(state.text_channel_id)
+                    if isinstance(channel, discord.abc.Messageable):
+                        try:
+                            await _send_now_playing_card(channel, resolved_track)
+                        except discord.HTTPException:
+                            pass
                 return
 
             state.current = None
@@ -754,81 +801,11 @@ class MusicCog(commands.Cog, name="Music"):
     # ------------------------------------------------------------------
 
     @commands.hybrid_command(
-        name="testaudio",
-        description="Diagnostic: join VC and play a 3-second 440Hz test tone via FFmpeg.",
-    )
-    @commands.guild_only()
-    async def testaudio(self, ctx: commands.Context[ShaantiNivasBot]) -> None:
-        """Play a local 3-second 440Hz FFmpeg sine wave to diagnose VC audio."""
-        if ctx.guild is None:
-            return
-        vc = await self._ensure_voice(ctx)
-        if vc is None or vc.channel is None:
-            return
-
-        if vc.is_playing() or vc.is_paused():
-            await ctx.send(
-                embed=error_embed(
-                    "Already Playing",
-                    "Stop current playback with `/stop` before running `?testaudio`.",
-                    footer="Dhwani • Audio Diagnostic",
-                )
-            )
-            return
-
-        try:
-            audio_source = discord.FFmpegPCMAudio(
-                "sine=frequency=440:duration=3",
-                before_options="-f lavfi",
-                options="-vn",
-                stderr=sys.stderr,
-            )
-        except Exception as exc:
-            logger.exception("Dhwani ?testaudio FFmpeg initialization failed.")
-            await ctx.send(
-                embed=error_embed(
-                    "Test Audio Failed",
-                    f"FFmpeg could not initialize test tone: {exc}",
-                    footer="Dhwani • Audio Diagnostic",
-                )
-            )
-            return
-
-        def _after_test(error: Exception | None) -> None:
-            if error is not None:
-                logger.error(
-                    "Dhwani ?testaudio playback error in guild %s: %r",
-                    ctx.guild.id,  # type: ignore[union-attr]
-                    error,
-                    exc_info=error if isinstance(error, BaseException) else False,
-                )
-                print(
-                    f"[Dhwani TestAudio] Error in guild {ctx.guild.id}: {error}",  # type: ignore[union-attr]
-                    file=sys.stderr,
-                    flush=True,
-                )
-            else:
-                logger.info(
-                    "Dhwani ?testaudio finished cleanly in guild %s.",
-                    ctx.guild.id,  # type: ignore[union-attr]
-                )
-
-        logger.info("Dhwani starting ?testaudio in guild %s.", ctx.guild.id)
-        vc.play(audio_source, after=_after_test)
-        await ctx.send(
-            embed=info_embed(
-                "Playing Test Audio",
-                f"Playing a 3-second 440Hz sine tone in {vc.channel.mention}.",
-                footer="Dhwani • Audio Diagnostic",
-            )
-        )
-
-    @commands.hybrid_command(
         name="join",
         description="Join your current voice channel.",
     )
     @commands.guild_only()
-    async def join(self, ctx: commands.Context[ShaantiNivasBot]) -> None:
+    async def join(self, ctx: commands.Context[DhwaniBot]) -> None:
         """Join the user's voice channel and start idle timer unless 24/7 mode is enabled."""
         if ctx.guild is None:
             return
@@ -849,12 +826,11 @@ class MusicCog(commands.Cog, name="Music"):
             if is_247
             else f"Dhwani will disconnect after **{INACTIVITY_TIMEOUT_SECONDS // 60} minutes** of inactivity."
         )
-        await ctx.send(
-            embed=success_embed(
-                "Joined Voice Channel",
-                f"Connected to {vc.channel.mention}.\n{suffix}",
-                footer="Dhwani • Music Player",
-            )
+        await send_success(
+            ctx,
+            "Joined Voice Channel",
+            f"Connected to {vc.channel.mention}.\n{suffix}",
+            footer="Dhwani • Music Player",
         )
 
     @commands.hybrid_command(
@@ -862,7 +838,7 @@ class MusicCog(commands.Cog, name="Music"):
         description="Toggle 24/7 mode so Dhwani stays in voice indefinitely.",
     )
     @commands.guild_only()
-    async def toggle_247_cmd(self, ctx: commands.Context[ShaantiNivasBot]) -> None:
+    async def toggle_247_cmd(self, ctx: commands.Context[DhwaniBot]) -> None:
         """Toggle 24/7 stay-in-VC mode for this server."""
         if ctx.guild is None:
             return
@@ -871,33 +847,33 @@ class MusicCog(commands.Cog, name="Music"):
 
         if enabled:
             self._cancel_inactivity_timer(state)
-            await ctx.send(
-                embed=neutral_embed(
-                    "24/7 Mode Enabled",
-                    "Dhwani will now stay in the voice channel indefinitely (5-minute auto-disconnect disabled).",
-                    footer="Dhwani • Music Player",
-                )
+            await send_neutral(
+                ctx,
+                "24/7 Mode Enabled",
+                "Dhwani will now stay in the voice channel indefinitely (5-minute auto-disconnect disabled).",
+                footer="Dhwani • Music Player",
             )
         else:
             vc = ctx.guild.voice_client
             if isinstance(vc, discord.VoiceClient) and vc.is_connected() and not vc.is_playing():
                 await self._schedule_inactivity_disconnect(ctx.guild.id)
-            await ctx.send(
-                embed=neutral_embed(
-                    "24/7 Mode Disabled",
-                    f"5-minute inactivity auto-disconnect is back on for **{ctx.guild.name}**.",
-                    footer="Dhwani • Music Player",
-                )
+            await send_neutral(
+                ctx,
+                "24/7 Mode Disabled",
+                f"5-minute inactivity auto-disconnect is back on for **{ctx.guild.name}**.",
+                footer="Dhwani • Music Player",
             )
 
     @commands.hybrid_command(
         name="play",
-        description="Play a YouTube search/URL or a Spotify track/album/playlist.",
+        description="Play from YouTube or Spotify (supports URLs, 'sp <query>', 'yt <query>').",
     )
     @commands.guild_only()
-    @app_commands.describe(query="YouTube URL, search query, or Spotify URL.")
+    @app_commands.describe(
+        query="URL, search query, 'sp <query>' for Spotify search, or 'yt <query>' for YouTube."
+    )
     async def play(
-        self, ctx: commands.Context[ShaantiNivasBot], *, query: str
+        self, ctx: commands.Context[DhwaniBot], *, query: str
     ) -> None:
         """Queue and play audio from YouTube or Spotify."""
         await ctx.defer()
@@ -911,34 +887,43 @@ class MusicCog(commands.Cog, name="Music"):
 
         remaining_slots = MAX_QUEUE_SIZE - len(state.queue)
         if remaining_slots <= 0:
-            await ctx.send(
-                embed=error_embed(
-                    "Queue Full",
-                    f"The queue is full (max {MAX_QUEUE_SIZE} tracks).",
-                    footer="Dhwani • Music Player",
-                )
+            await send_error(
+                ctx,
+                "Queue Full",
+                f"The queue is full (max {MAX_QUEUE_SIZE} tracks).",
+                footer="Dhwani • Music Player",
             )
             return
 
+        clean_query = query.strip()
+        lower_query = clean_query.lower()
+
         try:
-            spotify_match = SPOTIFY_URL_RE.search(query.strip())
+            spotify_match = SPOTIFY_URL_RE.search(clean_query)
             if spotify_match:
                 kind = spotify_match.group(1) or spotify_match.group(3)
                 item_id = spotify_match.group(2) or spotify_match.group(4)
                 tracks = await self._resolve_spotify_tracks(
                     kind, item_id, ctx.author
                 )
+            elif lower_query.startswith("sp "):
+                sp_query = clean_query[3:].strip()
+                if not sp_query:
+                    raise MusicError("Provide a song name after `sp `, e.g. `?play sp blinding lights`.")
+                tracks = await self._search_spotify_track(sp_query, ctx.author)
+            elif lower_query.startswith("yt "):
+                yt_query = clean_query[3:].strip()
+                if not yt_query:
+                    raise MusicError("Provide a song name or URL after `yt `.")
+                tracks = await self._resolve_youtube_tracks(yt_query, ctx.author)
             else:
-                tracks = await self._resolve_youtube_tracks(
-                    query.strip(), ctx.author
-                )
+                tracks = await self._resolve_youtube_tracks(clean_query, ctx.author)
         except MusicError as exc:
-            await ctx.send(
-                embed=error_embed(
-                    "Could Not Load Track",
-                    str(exc),
-                    footer="Dhwani • Music Player",
-                )
+            await send_error(
+                ctx,
+                "Could Not Load Track",
+                str(exc),
+                footer="Dhwani • Music Player",
             )
             return
 
@@ -957,12 +942,11 @@ class MusicCog(commands.Cog, name="Music"):
         else:
             msg = f"Added **{len(added)}** tracks to the queue."
 
-        await ctx.send(
-            embed=success_embed(
-                "Starting Playback" if was_idle else "Added to Queue",
-                msg,
-                footer=f"Dhwani • Requested by {ctx.author.display_name}",
-            )
+        await send_success(
+            ctx,
+            "Starting Playback" if was_idle else "Added to Queue",
+            msg,
+            footer=f"Dhwani • Requested by {ctx.author.display_name}",
         )
 
         if was_idle:
@@ -970,32 +954,30 @@ class MusicCog(commands.Cog, name="Music"):
 
     @commands.hybrid_command(name="pause", description="Pause the current track.")
     @commands.guild_only()
-    async def pause(self, ctx: commands.Context[ShaantiNivasBot]) -> None:
+    async def pause(self, ctx: commands.Context[DhwaniBot]) -> None:
         """Pause voice playback."""
         guild = ctx.guild
         vc = guild.voice_client if guild else None
         if guild is None or not isinstance(vc, discord.VoiceClient) or not vc.is_playing():
-            await ctx.send(
-                embed=error_embed("Not Playing", "Nothing is currently playing.", footer="Dhwani • Music Player")
+            await send_error(
+                ctx, "Not Playing", "Nothing is currently playing.", footer="Dhwani • Music Player"
             )
             return
 
         vc.pause()
         await self._schedule_inactivity_disconnect(guild.id)
         await self._sync_presence(None)
-        await ctx.send(
-            embed=neutral_embed("Paused", "Paused playback.", footer="Dhwani • Music Player")
-        )
+        await send_neutral(ctx, "Paused", "Paused playback.", footer="Dhwani • Music Player")
 
     @commands.hybrid_command(name="resume", description="Resume the paused track.")
     @commands.guild_only()
-    async def resume(self, ctx: commands.Context[ShaantiNivasBot]) -> None:
+    async def resume(self, ctx: commands.Context[DhwaniBot]) -> None:
         """Resume paused voice playback."""
         guild = ctx.guild
         vc = guild.voice_client if guild else None
         if guild is None or not isinstance(vc, discord.VoiceClient) or not vc.is_paused():
-            await ctx.send(
-                embed=error_embed("Not Paused", "Playback is not paused.", footer="Dhwani • Music Player")
+            await send_error(
+                ctx, "Not Paused", "Playback is not paused.", footer="Dhwani • Music Player"
             )
             return
 
@@ -1003,55 +985,53 @@ class MusicCog(commands.Cog, name="Music"):
         self._cancel_inactivity_timer(state)
         vc.resume()
         await self._sync_presence(state.current)
-        await ctx.send(
-            embed=success_embed("Resumed", "Resumed playback.", footer="Dhwani • Music Player")
-        )
+        await send_success(ctx, "Resumed", "Resumed playback.", footer="Dhwani • Music Player")
 
     @commands.hybrid_command(name="skip", description="Skip the current track.")
     @commands.guild_only()
-    async def skip(self, ctx: commands.Context[ShaantiNivasBot]) -> None:
+    async def skip(self, ctx: commands.Context[DhwaniBot]) -> None:
         """Skip the currently playing track."""
         guild = ctx.guild
         vc = guild.voice_client if guild else None
         if guild is None or not isinstance(vc, discord.VoiceClient) or (
             not vc.is_playing() and not vc.is_paused()
         ):
-            await ctx.send(
-                embed=error_embed("Nothing Playing", "Nothing is currently playing to skip.", footer="Dhwani • Music Player")
+            await send_error(
+                ctx,
+                "Nothing Playing",
+                "Nothing is currently playing to skip.",
+                footer="Dhwani • Music Player",
             )
             return
 
         state = self._get_state(guild.id)
         skipped_title = state.current.title if state.current else "Current track"
         vc.stop()
-        await ctx.send(
-            embed=neutral_embed("Skipped", f"Skipped **{skipped_title}**.", footer="Dhwani • Music Player")
+        await send_neutral(
+            ctx, "Skipped", f"Skipped **{skipped_title}**.", footer="Dhwani • Music Player"
         )
 
     @commands.hybrid_command(name="queue", description="Show the current music queue.")
     @commands.guild_only()
-    async def queue_cmd(self, ctx: commands.Context[ShaantiNivasBot]) -> None:
+    async def queue_cmd(self, ctx: commands.Context[DhwaniBot]) -> None:
         """Display the active track and upcoming queue."""
         if ctx.guild is None:
             return
         state = self._get_state(ctx.guild.id)
 
         if state.current is None and not state.queue:
-            await ctx.send(
-                embed=info_embed("Queue Empty", "The queue is currently empty.", footer="Dhwani • Music Player")
+            await send_info(
+                ctx, "Queue Empty", "The queue is currently empty.", footer="Dhwani • Music Player"
             )
             return
 
-        embed = info_embed(
-            f"{ctx.guild.name} Music Queue",
-            "",
-            footer=f"Dhwani • {ctx.guild.name}",
-        )
+        fields: list[tuple[str, str]] = []
         if state.current:
-            embed.add_field(
-                name="Now Playing",
-                value=f"**{state.current.title}** (`{_format_duration(state.current.duration)}`)",
-                inline=False,
+            fields.append(
+                (
+                    "Now Playing",
+                    f"**{state.current.title}** (`{_format_duration(state.current.duration)}`)",
+                )
             )
 
         if state.queue:
@@ -1063,27 +1043,32 @@ class MusicCog(commands.Cog, name="Music"):
             ]
             if len(state.queue) > 10:
                 preview_lines.append(f"...and **{len(state.queue) - 10}** more.")
-            embed.add_field(
-                name=f"Up Next ({len(state.queue)})",
-                value="\n".join(preview_lines),
-                inline=False,
-            )
+            fields.append((f"Up Next ({len(state.queue)})", "\n".join(preview_lines)))
         else:
-            embed.add_field(name="Up Next", value="No tracks queued.", inline=False)
+            fields.append(("Up Next", "No tracks queued."))
 
-        await ctx.send(embed=embed)
+        await send_info(
+            ctx,
+            f"{ctx.guild.name} Music Queue",
+            "",
+            fields=fields,
+            footer=f"Dhwani • {ctx.guild.name}",
+        )
 
     @commands.hybrid_command(
         name="stop", description="Stop playback, clear the queue, and disconnect."
     )
     @commands.guild_only()
-    async def stop(self, ctx: commands.Context[ShaantiNivasBot]) -> None:
+    async def stop(self, ctx: commands.Context[DhwaniBot]) -> None:
         """Stop playback, clear queue, and leave voice channel."""
         guild = ctx.guild
         vc = guild.voice_client if guild else None
         if guild is None or not isinstance(vc, discord.VoiceClient):
-            await ctx.send(
-                embed=error_embed("Not Connected", "Dhwani is not connected to a voice channel.", footer="Dhwani • Music Player")
+            await send_error(
+                ctx,
+                "Not Connected",
+                "Dhwani is not connected to a voice channel.",
+                footer="Dhwani • Music Player",
             )
             return
 
@@ -1099,15 +1084,14 @@ class MusicCog(commands.Cog, name="Music"):
             state.stopping = False
 
         await self._sync_presence(None)
-        await ctx.send(
-            embed=success_embed(
-                "Stopped",
-                "Stopped playback, cleared the queue, and disconnected.",
-                footer="Dhwani • Music Player",
-            )
+        await send_success(
+            ctx,
+            "Stopped",
+            "Stopped playback, cleared the queue, and disconnected.",
+            footer="Dhwani • Music Player",
         )
 
 
-async def setup(bot: ShaantiNivasBot) -> None:
+async def setup(bot: DhwaniBot) -> None:
     """Register the MusicCog with the bot."""
     await bot.add_cog(MusicCog(bot))

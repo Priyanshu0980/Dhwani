@@ -12,7 +12,7 @@ from discord.ext import commands
 from dotenv import load_dotenv
 
 from database import DEFAULT_PREFIX, Database
-from utils.embeds import error_embed, info_embed
+from utils.embeds import send_error, send_info
 
 BOT_NAME = "Dhwani"
 
@@ -21,6 +21,8 @@ INITIAL_EXTENSIONS: tuple[str, ...] = (
     "cogs.roles",
     "cogs.music",
     "cogs.chat",
+    "cogs.afk",
+    "cogs.utility",
 )
 
 logger = logging.getLogger("dhwani")
@@ -37,14 +39,14 @@ def _configure_logging() -> None:
 
 
 async def _resolve_prefix(
-    bot: ShaantiNivasBot, message: discord.Message
+    bot: DhwaniBot, message: discord.Message
 ) -> list[str]:
     if message.guild is None:
         return [DEFAULT_PREFIX]
     return await bot.db.get_prefixes(message.guild.id)
 
 
-class ShaantiNivasBot(commands.Bot):
+class DhwaniBot(commands.Bot):
     """Dhwani — multi-server modular Discord bot with per-guild SQLite configuration."""
 
     bot_name: str = BOT_NAME
@@ -53,6 +55,7 @@ class ShaantiNivasBot(commands.Bot):
         intents = discord.Intents.default()
         intents.message_content = True
         intents.members = True
+        intents.presences = True
 
         super().__init__(
             command_prefix=_resolve_prefix,  # type: ignore[arg-type]
@@ -61,7 +64,8 @@ class ShaantiNivasBot(commands.Bot):
         )
         self.db = db
         self.default_status_text = (
-            os.getenv("BOT_STATUS_TEXT", "Shaanti Nivas").strip() or "Shaanti Nivas"
+            os.getenv("BOT_STATUS_TEXT", "music & vibes | ?help").strip()
+            or "music & vibes | ?help"
         )
         self.tree.on_error = self.on_app_command_error
         self._register_core_commands()
@@ -69,17 +73,17 @@ class ShaantiNivasBot(commands.Bot):
     def _register_core_commands(self) -> None:
         @self.hybrid_command(
             name="ping",
-            description="Check if Dhwani is online and show WebSocket latency.",
+            description="Check Dhwani's WebSocket latency.",
         )
-        async def ping_command(ctx: commands.Context[ShaantiNivasBot]) -> None:
+        async def ping_command(ctx: commands.Context[DhwaniBot]) -> None:
             latency_ms = round(self.latency * 1000)
-            await ctx.send(f"Pong! Dhwani is online ({latency_ms}ms)")
+            await ctx.send(f"Pong! {latency_ms}ms")
 
         @self.hybrid_command(
             name="help",
             description="See everything Dhwani can do in this server.",
         )
-        async def help_command(ctx: commands.Context[ShaantiNivasBot]) -> None:
+        async def help_command(ctx: commands.Context[DhwaniBot]) -> None:
             if ctx.guild is not None:
                 prefixes = await self.db.get_prefixes_ordered(ctx.guild.id)
                 primary = prefixes[0]
@@ -90,48 +94,48 @@ class ShaantiNivasBot(commands.Bot):
                 prefix_display = f"`{DEFAULT_PREFIX}`"
                 server_label = "Discord"
 
-            embed = info_embed(
+            await send_info(
+                ctx,
                 f"{self.bot_name} — Command Guide",
                 (
                     f"Hey! I'm **{self.bot_name}**, hanging out in **{server_label}**.\n"
-                    f"Active prefixes: {prefix_display} (or use `/` slash commands)"
+                    f"Active prefixes: {prefix_display} (or `/` slash commands)"
                 ),
+                fields=[
+                    (
+                        "Music & Voice",
+                        (
+                            f"`{primary}join` • `{primary}247` • `{primary}play <query/url>`\n"
+                            f"`{primary}play sp <query>` (Spotify) • `{primary}play yt <query>` (YouTube)\n"
+                            f"`{primary}pause` • `{primary}resume` • `{primary}skip` • `{primary}queue` • `{primary}stop`"
+                        ),
+                    ),
+                    (
+                        "Tiered Roles (`?role`)",
+                        (
+                            f"`{primary}role @user` (interactive dropdown) • `{primary}role list [@staff]`\n"
+                            f"`{primary}role add <name> @user` • `{primary}role remove <name> @user`\n"
+                            f"`{primary}role set <name> @role [@staff]` • `{primary}role staff @role`\n"
+                            f"`{primary}role management @role` • `{primary}role bot-admin @user`"
+                        ),
+                    ),
+                    (
+                        "Prefixes & Config (Admins)",
+                        (
+                            f"`{primary}prefix add <p>` • `{primary}prefix set <p>` • `{primary}prefix remove <p>` • `{primary}prefix list`\n"
+                            f"`{primary}activate [#channel]` • `{primary}disable [#channel]` • `{primary}proactive on/off` • `{primary}config`"
+                        ),
+                    ),
+                    (
+                        "AFK, Nickname & Chat",
+                        (
+                            f"`{primary}afk [reason]` • `{primary}nick [@user] [name/reset]` • `{primary}ping`\n"
+                            "Mention or reply to me anywhere, or chat in activated channels."
+                        ),
+                    ),
+                ],
                 footer=f"{self.bot_name} • {server_label}",
             )
-            embed.add_field(
-                name="Music & Voice",
-                value=(
-                    f"`{primary}join` • `{primary}247` • `{primary}play <query/url>`\n"
-                    f"`{primary}pause` • `{primary}resume` • `{primary}skip` • `{primary}queue` • `{primary}stop`"
-                ),
-                inline=False,
-            )
-            embed.add_field(
-                name="Perk Roles (Staff)",
-                value=(
-                    f"`{primary}<perk> @user` (toggle) • `{primary}grant @user <perk>` • `{primary}revoke @user <perk>`"
-                ),
-                inline=False,
-            )
-            embed.add_field(
-                name="Server Setup (Admins / Owner)",
-                value=(
-                    f"`{primary}set prefix <p>` • `{primary}add prefix <p>` • `{primary}remove prefix <p>` • `{primary}list prefix`\n"
-                    f"`{primary}staff @role` • `{primary}perk <name> @role` • `{primary}remove-perk <name>`\n"
-                    f"`{primary}activate [#channel]` • `{primary}disable [#channel]` • `{primary}config`\n"
-                    f"`{primary}add-admin @user` • `{primary}remove-admin @user` *(Server Owner only)*"
-                ),
-                inline=False,
-            )
-            embed.add_field(
-                name="AI Chat & Utility",
-                value=(
-                    f"Mention me, reply to me, or chat in `{primary}activate` channels.\n"
-                    f"`{primary}ping` — Check bot latency"
-                ),
-                inline=False,
-            )
-            await ctx.send(embed=embed)
 
     async def set_default_presence(self) -> None:
         """Set Dhwani's default listening status."""
@@ -198,11 +202,10 @@ class ShaantiNivasBot(commands.Bot):
 
     async def on_command_error(
         self,
-        ctx: commands.Context[ShaantiNivasBot],
+        ctx: commands.Context[DhwaniBot],
         error: commands.CommandError,
     ) -> None:
         """Global public error handler for prefix and hybrid commands."""
-        # Ignore unknown commands so dynamic ?<perk> @user toggles do not trigger errors.
         if isinstance(error, commands.CommandNotFound):
             return
 
@@ -233,12 +236,11 @@ class ShaantiNivasBot(commands.Bot):
 
         footer_scope = ctx.guild.name if ctx.guild else "DM"
         try:
-            await ctx.send(
-                embed=error_embed(
-                    "Command Error",
-                    message,
-                    footer=f"{self.bot_name} • {footer_scope}",
-                )
+            await send_error(
+                ctx,
+                "Command Error",
+                message,
+                footer=f"{self.bot_name} • {footer_scope}",
             )
         except discord.HTTPException:
             logger.debug("Could not send error response for command %s.", ctx.command)
@@ -270,21 +272,15 @@ class ShaantiNivasBot(commands.Bot):
             message = f"{self.bot_name} ran into an unexpected error while running that command."
 
         footer_scope = interaction.guild.name if interaction.guild else "DM"
-        embed = error_embed(
-            "Command Error",
-            message,
-            footer=f"{self.bot_name} • {footer_scope}",
-        )
         try:
-            if interaction.response.is_done():
-                await interaction.followup.send(embed=embed)
-            else:
-                await interaction.response.send_message(embed=embed)
+            await send_error(
+                interaction,
+                "Command Error",
+                message,
+                footer=f"{self.bot_name} • {footer_scope}",
+            )
         except discord.HTTPException:
             logger.debug("Could not send error response to interaction %s.", interaction.id)
-
-
-DhwaniBot = ShaantiNivasBot
 
 
 def main() -> int:
@@ -299,7 +295,7 @@ def main() -> int:
         )
         return 1
 
-    bot = ShaantiNivasBot(db=Database())
+    bot = DhwaniBot(db=Database())
     try:
         bot.run(token, log_handler=None)
     except discord.LoginFailure:

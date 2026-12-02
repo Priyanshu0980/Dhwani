@@ -1,9 +1,10 @@
-"""Async SQLite persistence layer for per-guild Dhwani configuration."""
+"""Async SQLite persistence layer for per-guild Dhwani configuration and state."""
 
 from __future__ import annotations
 
 import logging
 import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -13,7 +14,37 @@ logger = logging.getLogger("dhwani.database")
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "data" / "dhwani.db"
 DEFAULT_PREFIX = "?"
-MAX_PREFIXES_PER_GUILD = 3
+MAX_CUSTOM_PREFIXES = 2  # Plus permanent '?' = 3 total max.
+MAX_USER_MEMORY_FACTS = 5
+
+
+@dataclass(frozen=True, slots=True)
+class PerkRoleEntry:
+    """Represents a bound assignable role and its optional staff-role scope."""
+
+    alias_name: str
+    role_id: int
+    staff_role_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AfkRecord:
+    """Active AFK status for a user in a guild."""
+
+    user_id: int
+    reason: str
+    since_ts: int
+
+
+@dataclass(frozen=True, slots=True)
+class AfkPingRecord:
+    """Saved mention while a user was AFK."""
+
+    pinger_id: int
+    snippet: str
+    channel_id: int
+    jump_url: str
+    pinged_at: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,15 +53,17 @@ class GuildSettings:
 
     guild_id: int
     prefixes: list[str] = field(default_factory=lambda: [DEFAULT_PREFIX])
+    management_roles: list[int] = field(default_factory=list)
     staff_roles: list[int] = field(default_factory=list)
-    perk_roles: dict[str, int] = field(default_factory=dict)
+    perk_roles: list[PerkRoleEntry] = field(default_factory=list)
     chat_channels: list[int] = field(default_factory=list)
     bot_admins: list[int] = field(default_factory=list)
     always_on_247: bool = False
+    proactive_enabled: bool = False
 
 
 class Database:
-    """Manages guild-isolated settings in an async SQLite database."""
+    """Manages guild-isolated settings, AFK state, and memories in async SQLite."""
 
     def __init__(self, db_path: str | Path | None = None) -> None:
         raw = db_path or os.getenv("DB_PATH", "").strip() or DEFAULT_DB_PATH
@@ -51,7 +84,7 @@ class Database:
         await self._conn.execute("PRAGMA journal_mode=WAL;")
         await self._conn.execute("PRAGMA foreign_keys=ON;")
         await self._create_tables()
-        await self._migrate_bot_admins_if_needed()
+        await self._run_migrations()
         logger.info("Dhwani database ready at %s.", self.db_path)
 
     async def close(self) -> None:
@@ -72,6 +105,12 @@ class Database:
                 PRIMARY KEY (guild_id, prefix)
             );
 
+            CREATE TABLE IF NOT EXISTS management_roles (
+                guild_id INTEGER NOT NULL,
+                role_id  INTEGER NOT NULL,
+                PRIMARY KEY (guild_id, role_id)
+            );
+
             CREATE TABLE IF NOT EXISTS staff_roles (
                 guild_id INTEGER NOT NULL,
                 role_id  INTEGER NOT NULL,
@@ -79,9 +118,10 @@ class Database:
             );
 
             CREATE TABLE IF NOT EXISTS perk_roles (
-                guild_id   INTEGER NOT NULL,
-                alias_name TEXT NOT NULL COLLATE NOCASE,
-                role_id    INTEGER NOT NULL,
+                guild_id      INTEGER NOT NULL,
+                alias_name    TEXT NOT NULL COLLATE NOCASE,
+                role_id       INTEGER NOT NULL,
+                staff_role_id INTEGER DEFAULT NULL,
                 PRIMARY KEY (guild_id, alias_name)
             );
 
@@ -101,61 +141,95 @@ class Database:
                 guild_id  INTEGER PRIMARY KEY,
                 always_on INTEGER NOT NULL DEFAULT 0
             );
+
+            CREATE TABLE IF NOT EXISTS afk_users (
+                guild_id INTEGER NOT NULL,
+                user_id  INTEGER NOT NULL,
+                reason   TEXT NOT NULL,
+                since_ts INTEGER NOT NULL,
+                PRIMARY KEY (guild_id, user_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS afk_pings (
+                id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id       INTEGER NOT NULL,
+                target_user_id INTEGER NOT NULL,
+                pinger_id      INTEGER NOT NULL,
+                snippet        TEXT NOT NULL,
+                channel_id     INTEGER NOT NULL,
+                jump_url       TEXT NOT NULL,
+                pinged_at      INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS user_memories (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id   INTEGER NOT NULL,
+                user_id    INTEGER NOT NULL,
+                fact       TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS chat_settings (
+                guild_id          INTEGER PRIMARY KEY,
+                proactive_enabled INTEGER NOT NULL DEFAULT 0,
+                last_proactive_at INTEGER NOT NULL DEFAULT 0
+            );
             """
         )
         await self.conn.commit()
 
-    async def _migrate_bot_admins_if_needed(self) -> None:
-        """Migrate legacy role/user bot_admins schema to user_id-only schema."""
+    async def _run_migrations(self) -> None:
+        """Apply non-destructive schema migrations for existing databases."""
         async with self.conn.execute("PRAGMA table_info(bot_admins)") as cursor:
-            columns = {row[1] for row in await cursor.fetchall()}
+            bot_admin_cols = {row[1] for row in await cursor.fetchall()}
+        if "target_type" in bot_admin_cols:
+            logger.info("Migrating legacy bot_admins table to user_id schema.")
+            await self.conn.executescript(
+                """
+                CREATE TABLE bot_admins_new (
+                    guild_id INTEGER NOT NULL,
+                    user_id  INTEGER NOT NULL,
+                    PRIMARY KEY (guild_id, user_id)
+                );
+                INSERT OR IGNORE INTO bot_admins_new (guild_id, user_id)
+                SELECT guild_id, target_id FROM bot_admins WHERE target_type = 'user';
+                DROP TABLE bot_admins;
+                ALTER TABLE bot_admins_new RENAME TO bot_admins;
+                """
+            )
 
-        if "target_type" not in columns:
-            return
+        async with self.conn.execute("PRAGMA table_info(perk_roles)") as cursor:
+            perk_cols = {row[1] for row in await cursor.fetchall()}
+        if "staff_role_id" not in perk_cols:
+            logger.info("Adding staff_role_id column to perk_roles table.")
+            await self.conn.execute(
+                "ALTER TABLE perk_roles ADD COLUMN staff_role_id INTEGER DEFAULT NULL"
+            )
 
-        logger.info("Migrating legacy bot_admins table to user_id schema.")
-        await self.conn.executescript(
-            """
-            CREATE TABLE bot_admins_new (
-                guild_id INTEGER NOT NULL,
-                user_id  INTEGER NOT NULL,
-                PRIMARY KEY (guild_id, user_id)
-            );
-            INSERT OR IGNORE INTO bot_admins_new (guild_id, user_id)
-            SELECT guild_id, target_id FROM bot_admins WHERE target_type = 'user';
-            DROP TABLE bot_admins;
-            ALTER TABLE bot_admins_new RENAME TO bot_admins;
-            """
-        )
         await self.conn.commit()
 
     # ------------------------------------------------------------------
-    # Dynamic Prefixes (up to 3 per guild, default '?')
+    # Dynamic Prefixes (permanent '?' + up to 2 custom prefixes = 3 max)
     # ------------------------------------------------------------------
 
     async def _ensure_default_prefix(self, guild_id: int) -> None:
-        async with self.conn.execute(
-            "SELECT 1 FROM prefixes WHERE guild_id = ? LIMIT 1", (guild_id,)
-        ) as cursor:
-            exists = await cursor.fetchone()
-        if exists is None:
-            await self.conn.execute(
-                "INSERT INTO prefixes (guild_id, prefix, is_primary) VALUES (?, ?, 1)",
-                (guild_id, DEFAULT_PREFIX),
-            )
-            await self.conn.commit()
+        await self.conn.execute(
+            "INSERT OR IGNORE INTO prefixes (guild_id, prefix, is_primary) VALUES (?, ?, 1)",
+            (guild_id, DEFAULT_PREFIX),
+        )
+        await self.conn.commit()
 
     async def get_prefixes_ordered(self, guild_id: int) -> list[str]:
-        """Return prefixes ordered with the primary prefix first."""
+        """Return prefixes with default '?' first, followed by custom prefixes."""
         await self._ensure_default_prefix(guild_id)
         async with self.conn.execute(
             """
             SELECT prefix
             FROM prefixes
             WHERE guild_id = ?
-            ORDER BY is_primary DESC, rowid ASC
+            ORDER BY (prefix = ?) DESC, rowid ASC
             """,
-            (guild_id,),
+            (guild_id, DEFAULT_PREFIX),
         ) as cursor:
             rows = await cursor.fetchall()
         return [str(row[0]) for row in rows] or [DEFAULT_PREFIX]
@@ -170,54 +244,16 @@ class Database:
         self._prefix_cache[guild_id] = sorted_longest
         return sorted_longest
 
-    async def set_primary_prefix(
-        self, guild_id: int, new_prefix: str
-    ) -> tuple[bool, str]:
-        """Set or replace the guild's primary prefix."""
-        await self._ensure_default_prefix(guild_id)
-        async with self.conn.execute(
-            "SELECT prefix, is_primary FROM prefixes WHERE guild_id = ?",
-            (guild_id,),
-        ) as cursor:
-            rows = await cursor.fetchall()
-
-        existing = {str(r[0]): int(r[1]) for r in rows}
-        if existing.get(new_prefix) == 1:
-            return False, f"`{new_prefix}` is already the primary prefix."
-
-        if new_prefix in existing:
-            # Promote existing secondary prefix and remove old primary if another exists.
-            await self.conn.execute(
-                "DELETE FROM prefixes WHERE guild_id = ? AND is_primary = 1",
-                (guild_id,),
-            )
-            await self.conn.execute(
-                "UPDATE prefixes SET is_primary = 1 WHERE guild_id = ? AND prefix = ?",
-                (guild_id, new_prefix),
-            )
-        else:
-            await self.conn.execute(
-                "DELETE FROM prefixes WHERE guild_id = ? AND is_primary = 1",
-                (guild_id,),
-            )
-            await self.conn.execute(
-                "INSERT INTO prefixes (guild_id, prefix, is_primary) VALUES (?, ?, 1)",
-                (guild_id, new_prefix),
-            )
-
-        await self.conn.commit()
-        self._prefix_cache.pop(guild_id, None)
-        return True, f"Primary prefix set to `{new_prefix}`."
-
     async def add_prefix(self, guild_id: int, new_prefix: str) -> tuple[bool, str]:
-        """Add an additional prefix (up to MAX_PREFIXES_PER_GUILD)."""
+        """Add a custom prefix (up to 2 custom prefixes alongside '?')."""
         ordered = await self.get_prefixes_ordered(guild_id)
-        if new_prefix in ordered:
-            return False, f"Prefix `{new_prefix}` is already configured for this server."
-        if len(ordered) >= MAX_PREFIXES_PER_GUILD:
+        if new_prefix == DEFAULT_PREFIX or new_prefix in ordered:
+            return False, f"Prefix `{new_prefix}` is already active for this server."
+        custom_prefixes = [p for p in ordered if p != DEFAULT_PREFIX]
+        if len(custom_prefixes) >= MAX_CUSTOM_PREFIXES:
             return (
                 False,
-                f"This server already has the maximum of **{MAX_PREFIXES_PER_GUILD}** prefixes. Remove one before adding another.",
+                f"This server already has {MAX_CUSTOM_PREFIXES} custom prefixes (3 total including `{DEFAULT_PREFIX}`). Remove one first.",
             )
 
         await self.conn.execute(
@@ -226,50 +262,81 @@ class Database:
         )
         await self.conn.commit()
         self._prefix_cache.pop(guild_id, None)
-        return True, f"Added prefix `{new_prefix}`."
+        return True, f"Added custom prefix `{new_prefix}`."
+
+    async def set_custom_prefix(
+        self, guild_id: int, new_prefix: str
+    ) -> tuple[bool, str]:
+        """Replace all custom prefixes with <new_prefix> while keeping '?' active."""
+        await self._ensure_default_prefix(guild_id)
+        await self.conn.execute(
+            "DELETE FROM prefixes WHERE guild_id = ? AND prefix != ?",
+            (guild_id, DEFAULT_PREFIX),
+        )
+        if new_prefix != DEFAULT_PREFIX:
+            await self.conn.execute(
+                "INSERT INTO prefixes (guild_id, prefix, is_primary) VALUES (?, ?, 0)",
+                (guild_id, new_prefix),
+            )
+            msg = f"Custom prefix set to `{new_prefix}` (`{DEFAULT_PREFIX}` remains active)."
+        else:
+            msg = f"Cleared custom prefixes; `{DEFAULT_PREFIX}` remains active."
+
+        await self.conn.commit()
+        self._prefix_cache.pop(guild_id, None)
+        return True, msg
 
     async def remove_prefix(self, guild_id: int, target_prefix: str) -> tuple[bool, str]:
-        """Remove an existing prefix unless it is the last remaining one."""
+        """Remove a custom prefix; never allow removing default '?'."""
+        if target_prefix == DEFAULT_PREFIX:
+            return False, 'The default "?" prefix cannot be removed.'
+
         ordered = await self.get_prefixes_ordered(guild_id)
         if target_prefix not in ordered:
             return False, f"Prefix `{target_prefix}` is not configured for this server."
-        if len(ordered) <= 1:
-            return (
-                False,
-                "You cannot remove the last remaining prefix. Use `set prefix` to change it instead.",
-            )
-
-        async with self.conn.execute(
-            "SELECT is_primary FROM prefixes WHERE guild_id = ? AND prefix = ?",
-            (guild_id, target_prefix),
-        ) as cursor:
-            row = await cursor.fetchone()
-        was_primary = bool(row and row[0] == 1)
 
         await self.conn.execute(
             "DELETE FROM prefixes WHERE guild_id = ? AND prefix = ?",
             (guild_id, target_prefix),
         )
-
-        if was_primary:
-            await self.conn.execute(
-                """
-                UPDATE prefixes
-                SET is_primary = 1
-                WHERE rowid = (
-                    SELECT rowid FROM prefixes WHERE guild_id = ? ORDER BY rowid ASC LIMIT 1
-                )
-                """,
-                (guild_id,),
-            )
-
         await self.conn.commit()
         self._prefix_cache.pop(guild_id, None)
-        return True, f"Removed prefix `{target_prefix}`."
+        return True, f"Removed custom prefix `{target_prefix}`."
 
     # ------------------------------------------------------------------
-    # Staff Roles
+    # Management & Staff Roles
     # ------------------------------------------------------------------
+
+    async def toggle_management_role(self, guild_id: int, role_id: int) -> bool:
+        """Toggle a Management role for the guild. Returns True if added."""
+        async with self.conn.execute(
+            "SELECT 1 FROM management_roles WHERE guild_id = ? AND role_id = ? LIMIT 1",
+            (guild_id, role_id),
+        ) as cursor:
+            exists = await cursor.fetchone()
+
+        if exists is not None:
+            await self.conn.execute(
+                "DELETE FROM management_roles WHERE guild_id = ? AND role_id = ?",
+                (guild_id, role_id),
+            )
+            await self.conn.commit()
+            return False
+
+        await self.conn.execute(
+            "INSERT INTO management_roles (guild_id, role_id) VALUES (?, ?)",
+            (guild_id, role_id),
+        )
+        await self.conn.commit()
+        return True
+
+    async def get_management_roles(self, guild_id: int) -> list[int]:
+        async with self.conn.execute(
+            "SELECT role_id FROM management_roles WHERE guild_id = ? ORDER BY role_id",
+            (guild_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [int(row[0]) for row in rows]
 
     async def toggle_staff_role(self, guild_id: int, role_id: int) -> bool:
         """Toggle a staff role for the guild. Returns True if added, False if removed."""
@@ -303,18 +370,25 @@ class Database:
         return [int(row[0]) for row in rows]
 
     # ------------------------------------------------------------------
-    # Perk Roles
+    # Bound Assignable Perk Roles (optionally scoped to a staff role)
     # ------------------------------------------------------------------
 
     async def upsert_perk_role(
-        self, guild_id: int, alias_name: str, role_id: int
+        self,
+        guild_id: int,
+        alias_name: str,
+        role_id: int,
+        staff_role_id: int | None = None,
     ) -> bool:
         """Insert or update a perk role alias. Returns True if newly created."""
-        existing = await self.get_perk_role(guild_id, alias_name)
+        existing = await self.get_perk_role_entry(guild_id, alias_name)
         if existing is None:
             await self.conn.execute(
-                "INSERT INTO perk_roles (guild_id, alias_name, role_id) VALUES (?, ?, ?)",
-                (guild_id, alias_name, role_id),
+                """
+                INSERT INTO perk_roles (guild_id, alias_name, role_id, staff_role_id)
+                VALUES (?, ?, ?, ?)
+                """,
+                (guild_id, alias_name, role_id, staff_role_id),
             )
             await self.conn.commit()
             return True
@@ -322,10 +396,10 @@ class Database:
         await self.conn.execute(
             """
             UPDATE perk_roles
-            SET alias_name = ?, role_id = ?
+            SET alias_name = ?, role_id = ?, staff_role_id = ?
             WHERE guild_id = ? AND alias_name = ?
             """,
-            (alias_name, role_id, guild_id, alias_name),
+            (alias_name, role_id, staff_role_id, guild_id, alias_name),
         )
         await self.conn.commit()
         return False
@@ -338,12 +412,12 @@ class Database:
         await self.conn.commit()
         return cursor.rowcount > 0
 
-    async def get_perk_role(
+    async def get_perk_role_entry(
         self, guild_id: int, alias_name: str
-    ) -> tuple[str, int] | None:
+    ) -> PerkRoleEntry | None:
         async with self.conn.execute(
             """
-            SELECT alias_name, role_id
+            SELECT alias_name, role_id, staff_role_id
             FROM perk_roles
             WHERE guild_id = ? AND alias_name = ?
             """,
@@ -352,20 +426,54 @@ class Database:
             row = await cursor.fetchone()
         if row is None:
             return None
-        return str(row[0]), int(row[1])
+        return PerkRoleEntry(
+            alias_name=str(row[0]),
+            role_id=int(row[1]),
+            staff_role_id=int(row[2]) if row[2] is not None else None,
+        )
+
+    async def get_perk_role(
+        self, guild_id: int, alias_name: str
+    ) -> tuple[str, int] | None:
+        entry = await self.get_perk_role_entry(guild_id, alias_name)
+        if entry is None:
+            return None
+        return entry.alias_name, entry.role_id
+
+    async def get_perk_roles_detailed(
+        self, guild_id: int, staff_role_id: int | None = None
+    ) -> list[PerkRoleEntry]:
+        if staff_role_id is None:
+            query = """
+                SELECT alias_name, role_id, staff_role_id
+                FROM perk_roles
+                WHERE guild_id = ?
+                ORDER BY alias_name COLLATE NOCASE
+            """
+            params: tuple[int, ...] = (guild_id,)
+        else:
+            query = """
+                SELECT alias_name, role_id, staff_role_id
+                FROM perk_roles
+                WHERE guild_id = ? AND (staff_role_id IS NULL OR staff_role_id = ?)
+                ORDER BY alias_name COLLATE NOCASE
+            """
+            params = (guild_id, staff_role_id)
+
+        async with self.conn.execute(query, params) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            PerkRoleEntry(
+                alias_name=str(row[0]),
+                role_id=int(row[1]),
+                staff_role_id=int(row[2]) if row[2] is not None else None,
+            )
+            for row in rows
+        ]
 
     async def get_perk_roles(self, guild_id: int) -> dict[str, int]:
-        async with self.conn.execute(
-            """
-            SELECT alias_name, role_id
-            FROM perk_roles
-            WHERE guild_id = ?
-            ORDER BY alias_name COLLATE NOCASE
-            """,
-            (guild_id,),
-        ) as cursor:
-            rows = await cursor.fetchall()
-        return {str(row[0]): int(row[1]) for row in rows}
+        entries = await self.get_perk_roles_detailed(guild_id)
+        return {e.alias_name: e.role_id for e in entries}
 
     # ------------------------------------------------------------------
     # Activated AI Chat Channels
@@ -395,6 +503,13 @@ class Database:
             rows = await cursor.fetchall()
         return [int(row[0]) for row in rows]
 
+    async def get_all_chat_channels(self) -> list[tuple[int, int]]:
+        async with self.conn.execute(
+            "SELECT guild_id, channel_id FROM chat_channels"
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [(int(r[0]), int(r[1])) for r in rows]
+
     async def is_chat_channel(self, guild_id: int, channel_id: int) -> bool:
         async with self.conn.execute(
             "SELECT 1 FROM chat_channels WHERE guild_id = ? AND channel_id = ? LIMIT 1",
@@ -406,6 +521,14 @@ class Database:
     # ------------------------------------------------------------------
     # Bot Admins (User IDs per guild)
     # ------------------------------------------------------------------
+
+    async def toggle_bot_admin(self, guild_id: int, user_id: int) -> bool:
+        """Toggle Bot Admin status for a user. Returns True if added."""
+        if await self.is_bot_admin(guild_id, user_id):
+            await self.remove_bot_admin(guild_id, user_id)
+            return False
+        await self.add_bot_admin(guild_id, user_id)
+        return True
 
     async def add_bot_admin(self, guild_id: int, user_id: int) -> bool:
         cursor = await self.conn.execute(
@@ -466,6 +589,214 @@ class Database:
         return bool(new_value)
 
     # ------------------------------------------------------------------
+    # AFK System
+    # ------------------------------------------------------------------
+
+    async def set_afk(
+        self, guild_id: int, user_id: int, reason: str, since_ts: int | None = None
+    ) -> int:
+        ts = since_ts if since_ts is not None else int(time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO afk_users (guild_id, user_id, reason, since_ts)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                reason = excluded.reason,
+                since_ts = excluded.since_ts
+            """,
+            (guild_id, user_id, reason, ts),
+        )
+        await self.conn.commit()
+        return ts
+
+    async def get_afk(self, guild_id: int, user_id: int) -> AfkRecord | None:
+        async with self.conn.execute(
+            "SELECT user_id, reason, since_ts FROM afk_users WHERE guild_id = ? AND user_id = ? LIMIT 1",
+            (guild_id, user_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        return AfkRecord(user_id=int(row[0]), reason=str(row[1]), since_ts=int(row[2]))
+
+    async def get_afk_user_ids(self, guild_id: int) -> set[int]:
+        async with self.conn.execute(
+            "SELECT user_id FROM afk_users WHERE guild_id = ?",
+            (guild_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return {int(row[0]) for row in rows}
+
+    async def add_afk_ping(
+        self,
+        guild_id: int,
+        target_user_id: int,
+        pinger_id: int,
+        snippet: str,
+        channel_id: int,
+        jump_url: str,
+        pinged_at: int | None = None,
+    ) -> None:
+        ts = pinged_at if pinged_at is not None else int(time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO afk_pings (
+                guild_id, target_user_id, pinger_id, snippet, channel_id, jump_url, pinged_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (guild_id, target_user_id, pinger_id, snippet[:100], channel_id, jump_url, ts),
+        )
+        await self.conn.commit()
+
+    async def pop_afk_with_pings(
+        self, guild_id: int, user_id: int
+    ) -> tuple[AfkRecord | None, list[AfkPingRecord]]:
+        record = await self.get_afk(guild_id, user_id)
+        if record is None:
+            return None, []
+
+        async with self.conn.execute(
+            """
+            SELECT pinger_id, snippet, channel_id, jump_url, pinged_at
+            FROM afk_pings
+            WHERE guild_id = ? AND target_user_id = ?
+            ORDER BY id ASC
+            """,
+            (guild_id, user_id),
+        ) as cursor:
+            rows = await cursor.fetchall()
+
+        pings = [
+            AfkPingRecord(
+                pinger_id=int(r[0]),
+                snippet=str(r[1]),
+                channel_id=int(r[2]),
+                jump_url=str(r[3]),
+                pinged_at=int(r[4]),
+            )
+            for r in rows
+        ]
+
+        await self.conn.execute(
+            "DELETE FROM afk_users WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        await self.conn.execute(
+            "DELETE FROM afk_pings WHERE guild_id = ? AND target_user_id = ?",
+            (guild_id, user_id),
+        )
+        await self.conn.commit()
+        return record, pings
+
+    # ------------------------------------------------------------------
+    # Per-User AI Memory & Proactive Chat Settings
+    # ------------------------------------------------------------------
+
+    async def get_user_facts(self, guild_id: int, user_id: int) -> list[str]:
+        async with self.conn.execute(
+            """
+            SELECT fact
+            FROM user_memories
+            WHERE guild_id = ? AND user_id = ?
+            ORDER BY updated_at ASC, id ASC
+            """,
+            (guild_id, user_id),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [str(row[0]) for row in rows]
+
+    async def add_user_fact(
+        self,
+        guild_id: int,
+        user_id: int,
+        fact: str,
+        max_facts: int = MAX_USER_MEMORY_FACTS,
+    ) -> None:
+        clean_fact = fact.strip()[:120]
+        if not clean_fact:
+            return
+        now = int(time.time())
+
+        async with self.conn.execute(
+            """
+            SELECT id, fact
+            FROM user_memories
+            WHERE guild_id = ? AND user_id = ?
+            ORDER BY updated_at ASC, id ASC
+            """,
+            (guild_id, user_id),
+        ) as cursor:
+            rows = await cursor.fetchall()
+
+        lower_new = clean_fact.lower()
+        for row_id, existing_fact in rows:
+            if str(existing_fact).strip().lower() == lower_new:
+                await self.conn.execute(
+                    "UPDATE user_memories SET updated_at = ? WHERE id = ?",
+                    (now, int(row_id)),
+                )
+                await self.conn.commit()
+                return
+
+        await self.conn.execute(
+            """
+            INSERT INTO user_memories (guild_id, user_id, fact, updated_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (guild_id, user_id, clean_fact, now),
+        )
+
+        overflow = len(rows) + 1 - max_facts
+        if overflow > 0:
+            ids_to_delete = [int(r[0]) for r in rows[:overflow]]
+            placeholders = ",".join("?" for _ in ids_to_delete)
+            await self.conn.execute(
+                f"DELETE FROM user_memories WHERE id IN ({placeholders})",
+                ids_to_delete,
+            )
+
+        await self.conn.commit()
+
+    async def is_proactive_enabled(self, guild_id: int) -> bool:
+        async with self.conn.execute(
+            "SELECT proactive_enabled FROM chat_settings WHERE guild_id = ? LIMIT 1",
+            (guild_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return bool(row and row[0] == 1)
+
+    async def set_proactive_enabled(self, guild_id: int, enabled: bool) -> None:
+        val = 1 if enabled else 0
+        await self.conn.execute(
+            """
+            INSERT INTO chat_settings (guild_id, proactive_enabled, last_proactive_at)
+            VALUES (?, ?, 0)
+            ON CONFLICT(guild_id) DO UPDATE SET proactive_enabled = excluded.proactive_enabled
+            """,
+            (guild_id, val),
+        )
+        await self.conn.commit()
+
+    async def get_last_proactive_at(self, guild_id: int) -> int:
+        async with self.conn.execute(
+            "SELECT last_proactive_at FROM chat_settings WHERE guild_id = ? LIMIT 1",
+            (guild_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return int(row[0]) if row else 0
+
+    async def set_last_proactive_at(self, guild_id: int, ts: int) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO chat_settings (guild_id, proactive_enabled, last_proactive_at)
+            VALUES (?, 0, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET last_proactive_at = excluded.last_proactive_at
+            """,
+            (guild_id, ts),
+        )
+        await self.conn.commit()
+
+    # ------------------------------------------------------------------
     # Aggregate Snapshot
     # ------------------------------------------------------------------
 
@@ -473,9 +804,11 @@ class Database:
         return GuildSettings(
             guild_id=guild_id,
             prefixes=await self.get_prefixes_ordered(guild_id),
+            management_roles=await self.get_management_roles(guild_id),
             staff_roles=await self.get_staff_roles(guild_id),
-            perk_roles=await self.get_perk_roles(guild_id),
+            perk_roles=await self.get_perk_roles_detailed(guild_id),
             chat_channels=await self.get_chat_channels(guild_id),
             bot_admins=await self.get_bot_admins(guild_id),
             always_on_247=await self.is_247_enabled(guild_id),
+            proactive_enabled=await self.is_proactive_enabled(guild_id),
         )

@@ -1,1 +1,1 @@
-"""Command cogs for the Shaanti Nivas Discord bot."""
+"""Command cogs for the Dhwani Discord bot."""
