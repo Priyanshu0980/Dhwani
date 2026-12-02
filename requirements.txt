@@ -6,3 +6,4 @@ yt-dlp>=2024.12.13
 spotipy>=2.24.0
 groq>=0.13.0
 google-genai>=1.0.0
+davey>=0.1.0,<0.2.0
