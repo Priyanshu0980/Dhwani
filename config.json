@@ -1,0 +1,23 @@
+{
+  "server_name": "Shaanti Nivas",
+  "guild_id": null,
+  "roles": {
+    "allowed_staff_role_ids": [],
+    "perk_roles": {
+      "Media": 0,
+      "GIF": 0,
+      "React": 0,
+      "Spam": 0
+    }
+  },
+  "music": {
+    "inactivity_timeout_seconds": 300,
+    "max_queue_size": 100
+  },
+  "ai_chat": {
+    "channel_ids": [],
+    "memory_limit": 10,
+    "max_response_tokens": 220,
+    "persona_file": "persona.txt"
+  }
+}
