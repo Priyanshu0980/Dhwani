@@ -1,63 +1,77 @@
-"""In-Discord per-server configuration commands (/config)."""
+"""Per-server admin, prefix, staff, and perk configuration commands."""
 
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Awaitable, Callable
+from typing import TYPE_CHECKING
 
 import discord
 from discord import app_commands
 from discord.ext import commands
+
+from utils.embeds import error_embed, info_embed, neutral_embed, success_embed
+from utils.permissions import (
+    check_perk_role_safety,
+    is_bot_admin,
+    is_server_or_bot_owner,
+)
 
 if TYPE_CHECKING:
     from main import ShaantiNivasBot
 
 logger = logging.getLogger("dhwani.setup")
 
-
-def _config_embed(
-    title: str,
-    description: str,
-    color: discord.Color = discord.Color.blurple(),
-) -> discord.Embed:
-    embed = discord.Embed(title=title, description=description, color=color)
-    embed.set_footer(text="Dhwani • Server Configuration")
-    return embed
+MAX_PREFIX_LENGTH = 10
 
 
-@app_commands.guild_only()
-class SetupCog(
-    commands.GroupCog,
-    group_name="config",
-    group_description="Configure Dhwani's roles, chat channels, and permissions for this server.",
-):
-    """Server-isolated /config commands for Administrators, Bot Admins, and Bot Owner."""
+def _validate_prefix(raw: str) -> tuple[str | None, str | None]:
+    clean = raw.strip()
+    if not clean:
+        return None, "Prefix cannot be empty."
+    if any(ch.isspace() for ch in clean):
+        return None, "Prefix cannot contain spaces."
+    if len(clean) > MAX_PREFIX_LENGTH:
+        return None, f"Prefix cannot be longer than {MAX_PREFIX_LENGTH} characters."
+    return clean, None
+
+
+class SetupCog(commands.Cog, name="Setup"):
+    """Prefix, Bot Admin, Staff Role, and Perk Role setup commands."""
 
     def __init__(self, bot: ShaantiNivasBot) -> None:
         self.bot = bot
-        super().__init__()
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        """Restrict /config commands to Server Admins, Bot Admins, or the Bot Owner."""
-        guild = interaction.guild
-        if guild is None or not isinstance(interaction.user, discord.Member):
-            raise app_commands.NoPrivateMessage(
-                "Configuration commands can only be used inside a server."
+    async def _require_bot_admin(self, ctx: commands.Context[ShaantiNivasBot]) -> bool:
+        if ctx.guild is None:
+            await ctx.send(
+                embed=error_embed("Server Only", "This command can only be used inside a server.")
             )
+            return False
+        if not await is_bot_admin(self.bot, ctx.guild, ctx.author):
+            await ctx.send(
+                embed=error_embed(
+                    "Permission Denied",
+                    "Only the **Server Owner**, configured **Bot Admins**, or the **Bot Owner** can use this command.",
+                )
+            )
+            return False
+        return True
 
-        if interaction.user.guild_permissions.administrator:
-            return True
-
-        if await self.bot.is_owner(interaction.user):
-            return True
-
-        member_role_ids = {r.id for r in interaction.user.roles}
-        if await self.bot.db.is_bot_admin(guild.id, interaction.user.id, member_role_ids):
-            return True
-
-        raise app_commands.CheckFailure(
-            "Only **Server Administrators**, configured **Dhwani Bot Admins**, or the **Bot Owner** can use `/config` commands."
-        )
+    async def _require_owner(self, ctx: commands.Context[ShaantiNivasBot]) -> bool:
+        if ctx.guild is None:
+            await ctx.send(
+                embed=error_embed("Server Only", "This command can only be used inside a server.")
+            )
+            return False
+        if not await is_server_or_bot_owner(self.bot, ctx.guild, ctx.author):
+            await ctx.send(
+                embed=error_embed(
+                    "Owner Only",
+                    "Only the **Server Owner** (or **Bot Owner**) can manage Bot Admins.",
+                )
+            )
+            return False
+        return True
 
     async def _perk_name_autocomplete(
         self, interaction: discord.Interaction, current: str
@@ -72,302 +86,376 @@ class SetupCog(
             if needle in alias.lower()
         ][:25]
 
-    async def _toggle_role_entry(
-        self,
-        interaction: discord.Interaction,
-        role: discord.Role,
-        *,
-        adding: bool,
-        label: str,
-        db_action: Callable[[int, int], Awaitable[bool]],
+    # ------------------------------------------------------------------
+    # Dynamic Prefix Commands: set/add/remove/list prefix
+    # ------------------------------------------------------------------
+
+    @commands.hybrid_group(
+        name="set",
+        description="Server configuration setters.",
+    )
+    @commands.guild_only()
+    async def set_group(self, ctx: commands.Context[ShaantiNivasBot]) -> None:
+        if ctx.invoked_subcommand is None:
+            await ctx.send(
+                embed=neutral_embed(
+                    "Usage",
+                    f"Use `{ctx.prefix}set prefix <prefix>` to replace the primary prefix.",
+                )
+            )
+
+    @set_group.command(
+        name="prefix",
+        description="Set or replace this server's primary command prefix.",
+    )
+    @app_commands.describe(prefix="New primary prefix (max 10 characters, no spaces).")
+    async def set_prefix(
+        self, ctx: commands.Context[ShaantiNivasBot], prefix: str
     ) -> None:
-        guild = interaction.guild
-        if guild is None:
+        if not await self._require_bot_admin(ctx) or ctx.guild is None:
+            return
+        clean, err = _validate_prefix(prefix)
+        if err or clean is None:
+            await ctx.send(embed=error_embed("Invalid Prefix", err or "Invalid prefix."))
             return
 
-        if adding and role.is_default():
-            await interaction.response.send_message(
-                embed=_config_embed(
-                    "Invalid Role",
-                    "You cannot configure `@everyone` for this setting.",
-                    discord.Color.red(),
-                ),
-                ephemeral=True,
+        ok, msg = await self.bot.db.set_primary_prefix(ctx.guild.id, clean)
+        if ok:
+            prefixes = await self.bot.db.get_prefixes_ordered(ctx.guild.id)
+            formatted = ", ".join(f"`{p}`" for p in prefixes)
+            await ctx.send(
+                embed=success_embed(
+                    "Primary Prefix Updated",
+                    f"{msg}\nActive prefixes: {formatted}",
+                )
+            )
+        else:
+            await ctx.send(embed=neutral_embed("No Change", msg))
+
+    @commands.hybrid_group(
+        name="add",
+        description="Add server configuration entries.",
+    )
+    @commands.guild_only()
+    async def add_group(self, ctx: commands.Context[ShaantiNivasBot]) -> None:
+        if ctx.invoked_subcommand is None:
+            await ctx.send(
+                embed=neutral_embed(
+                    "Usage",
+                    f"Use `{ctx.prefix}add prefix <prefix>` to add an extra prefix (max 3).",
+                )
+            )
+
+    @add_group.command(
+        name="prefix",
+        description="Add an extra command prefix for this server (max 3).",
+    )
+    @app_commands.describe(prefix="Prefix to add (max 10 characters, no spaces).")
+    async def add_prefix(
+        self, ctx: commands.Context[ShaantiNivasBot], prefix: str
+    ) -> None:
+        if not await self._require_bot_admin(ctx) or ctx.guild is None:
+            return
+        clean, err = _validate_prefix(prefix)
+        if err or clean is None:
+            await ctx.send(embed=error_embed("Invalid Prefix", err or "Invalid prefix."))
+            return
+
+        ok, msg = await self.bot.db.add_prefix(ctx.guild.id, clean)
+        if ok:
+            prefixes = await self.bot.db.get_prefixes_ordered(ctx.guild.id)
+            formatted = ", ".join(f"`{p}`" for p in prefixes)
+            await ctx.send(
+                embed=success_embed(
+                    "Prefix Added",
+                    f"{msg}\nActive prefixes ({len(prefixes)}/3): {formatted}",
+                )
+            )
+        else:
+            await ctx.send(embed=error_embed("Cannot Add Prefix", msg))
+
+    @commands.hybrid_group(
+        name="remove",
+        description="Remove server configuration entries.",
+    )
+    @commands.guild_only()
+    async def remove_group(self, ctx: commands.Context[ShaantiNivasBot]) -> None:
+        if ctx.invoked_subcommand is None:
+            await ctx.send(
+                embed=neutral_embed(
+                    "Usage",
+                    f"Use `{ctx.prefix}remove prefix <prefix>` to remove a prefix.",
+                )
+            )
+
+    @remove_group.command(
+        name="prefix",
+        description="Remove an existing command prefix from this server.",
+    )
+    @app_commands.describe(prefix="The prefix to remove.")
+    async def remove_prefix(
+        self, ctx: commands.Context[ShaantiNivasBot], prefix: str
+    ) -> None:
+        if not await self._require_bot_admin(ctx) or ctx.guild is None:
+            return
+        clean = prefix.strip()
+        if not clean:
+            await ctx.send(embed=error_embed("Invalid Prefix", "Provide the prefix to remove."))
+            return
+
+        ok, msg = await self.bot.db.remove_prefix(ctx.guild.id, clean)
+        if ok:
+            prefixes = await self.bot.db.get_prefixes_ordered(ctx.guild.id)
+            formatted = ", ".join(f"`{p}`" for p in prefixes)
+            await ctx.send(
+                embed=success_embed(
+                    "Prefix Removed",
+                    f"{msg}\nActive prefixes ({len(prefixes)}/3): {formatted}",
+                )
+            )
+        else:
+            await ctx.send(embed=error_embed("Cannot Remove Prefix", msg))
+
+    @commands.hybrid_group(
+        name="list",
+        description="List server configuration entries.",
+    )
+    @commands.guild_only()
+    async def list_group(self, ctx: commands.Context[ShaantiNivasBot]) -> None:
+        if ctx.invoked_subcommand is None:
+            await ctx.send(
+                embed=neutral_embed(
+                    "Usage",
+                    f"Use `{ctx.prefix}list prefix` to view active prefixes.",
+                )
+            )
+
+    @list_group.command(
+        name="prefix",
+        description="Display all active command prefixes for this server.",
+    )
+    async def list_prefix(self, ctx: commands.Context[ShaantiNivasBot]) -> None:
+        if not await self._require_bot_admin(ctx) or ctx.guild is None:
+            return
+        prefixes = await self.bot.db.get_prefixes_ordered(ctx.guild.id)
+        lines = [
+            f"`{idx}.` `{pfx}`" + (" *(Primary)*" if idx == 1 else "")
+            for idx, pfx in enumerate(prefixes, start=1)
+        ]
+        await ctx.send(
+            embed=info_embed(
+                f"Active Prefixes — {ctx.guild.name}",
+                "\n".join(lines),
+                footer=f"Dhwani • {len(prefixes)}/3 prefixes configured",
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Bot Admin Management (Server Owner / Bot Owner only)
+    # ------------------------------------------------------------------
+
+    @commands.hybrid_command(
+        name="add-admin",
+        description="Grant Dhwani Bot Admin access to a user (Server Owner only).",
+    )
+    @commands.guild_only()
+    @app_commands.describe(user="The member to grant Bot Admin access.")
+    async def add_admin(
+        self, ctx: commands.Context[ShaantiNivasBot], user: discord.Member
+    ) -> None:
+        if not await self._require_owner(ctx) or ctx.guild is None:
+            return
+        if user.bot:
+            await ctx.send(
+                embed=error_embed("Invalid User", "Bots cannot be added as Bot Admins.")
             )
             return
 
-        changed = await db_action(guild.id, role.id)
-        if adding:
-            if changed:
-                await interaction.response.send_message(
-                    embed=_config_embed(
-                        f"{label} Added",
-                        f"{role.mention} has been added to **{label}s** for **{guild.name}**.",
-                        discord.Color.green(),
-                    ),
-                    ephemeral=True,
+        added = await self.bot.db.add_bot_admin(ctx.guild.id, user.id)
+        if added:
+            await ctx.send(
+                embed=success_embed(
+                    "Bot Admin Added",
+                    f"{user.mention} now has **Dhwani Bot Admin** access in **{ctx.guild.name}**.",
                 )
-            else:
-                await interaction.response.send_message(
-                    embed=_config_embed(
-                        "Already Configured",
-                        f"{role.mention} is already a **{label}** in **{guild.name}**.",
-                        discord.Color.orange(),
-                    ),
-                    ephemeral=True,
-                )
+            )
         else:
-            if changed:
-                await interaction.response.send_message(
-                    embed=_config_embed(
-                        f"{label} Removed",
-                        f"{role.mention} has been removed from **{label}s**.",
-                        discord.Color.green(),
-                    ),
-                    ephemeral=True,
+            await ctx.send(
+                embed=neutral_embed(
+                    "Already Bot Admin",
+                    f"{user.mention} is already a Dhwani Bot Admin.",
                 )
-            else:
-                await interaction.response.send_message(
-                    embed=_config_embed(
-                        "Not Found",
-                        f"{role.mention} was not listed in **{label}s**.",
-                        discord.Color.orange(),
-                    ),
-                    ephemeral=True,
-                )
+            )
 
-    @app_commands.command(
-        name="add-perk",
-        description="Add or update a perk role alias for /grant and /revoke.",
+    @commands.hybrid_command(
+        name="remove-admin",
+        description="Revoke Dhwani Bot Admin access from a user (Server Owner only).",
     )
+    @commands.guild_only()
+    @app_commands.describe(user="The member whose Bot Admin access should be revoked.")
+    async def remove_admin(
+        self, ctx: commands.Context[ShaantiNivasBot], user: discord.Member
+    ) -> None:
+        if not await self._require_owner(ctx) or ctx.guild is None:
+            return
+
+        removed = await self.bot.db.remove_bot_admin(ctx.guild.id, user.id)
+        if removed:
+            await ctx.send(
+                embed=success_embed(
+                    "Bot Admin Removed",
+                    f"Revoked **Dhwani Bot Admin** access from {user.mention}.",
+                )
+            )
+        else:
+            await ctx.send(
+                embed=error_embed(
+                    "Not a Bot Admin",
+                    f"{user.mention} was not listed as a Dhwani Bot Admin.",
+                )
+            )
+
+    # ------------------------------------------------------------------
+    # Staff & Perk Role Setup
+    # ------------------------------------------------------------------
+
+    @commands.hybrid_command(
+        name="staff",
+        description="Toggle a role as an authorized Staff role for perk commands.",
+    )
+    @commands.guild_only()
+    @app_commands.describe(role="The role to toggle as an authorized Staff role.")
+    async def staff_role(
+        self, ctx: commands.Context[ShaantiNivasBot], role: discord.Role
+    ) -> None:
+        if not await self._require_bot_admin(ctx) or ctx.guild is None:
+            return
+        if role.is_default():
+            await ctx.send(
+                embed=error_embed(
+                    "Invalid Role",
+                    "`@everyone` cannot be configured as a Staff role.",
+                )
+            )
+            return
+
+        added = await self.bot.db.toggle_staff_role(ctx.guild.id, role.id)
+        if added:
+            await ctx.send(
+                embed=success_embed(
+                    "Staff Role Enabled",
+                    f"{role.mention} can now assign and toggle perk roles in **{ctx.guild.name}**.",
+                )
+            )
+        else:
+            await ctx.send(
+                embed=neutral_embed(
+                    "Staff Role Disabled",
+                    f"{role.mention} has been removed from Staff roles in **{ctx.guild.name}**.",
+                )
+            )
+
+    @commands.hybrid_command(
+        name="perk",
+        description="Bind a short alias to a perk role (e.g. ?perk media @Media).",
+    )
+    @commands.guild_only()
     @app_commands.describe(
-        name="Display name shown in /grant and /revoke (e.g. Media, GIF, React).",
-        role="The Discord role to assign when that perk is granted.",
+        name="Short command alias (e.g. media, gif, react).",
+        role="The Discord role to bind to that alias.",
     )
-    async def add_perk(
+    async def perk_bind(
         self,
-        interaction: discord.Interaction,
+        ctx: commands.Context[ShaantiNivasBot],
         name: str,
         role: discord.Role,
     ) -> None:
-        guild = interaction.guild
-        if guild is None:
+        if not await self._require_bot_admin(ctx) or ctx.guild is None:
             return
 
-        clean_name = name.strip()
-        if not clean_name or len(clean_name) > 80:
-            await interaction.response.send_message(
-                embed=_config_embed(
-                    "Invalid Perk Name",
-                    "Perk name must be between 1 and 80 characters.",
-                    discord.Color.red(),
+        clean_name = name.strip().lower()
+        if not clean_name or len(clean_name) > 40 or any(ch.isspace() for ch in clean_name):
+            await ctx.send(
+                embed=error_embed(
+                    "Invalid Alias",
+                    "Perk alias must be 1–40 characters with no spaces (e.g., `media`).",
+                )
+            )
+            return
+
+        if self.bot.get_command(clean_name) is not None:
+            await ctx.send(
+                embed=error_embed(
+                    "Reserved Name",
+                    f"`{clean_name}` is a built-in command name. Choose a different perk alias.",
+                )
+            )
+            return
+
+        safe, reason = check_perk_role_safety(ctx.guild, role)
+        if not safe:
+            await ctx.send(
+                embed=error_embed(
+                    "This role can't be added.",
+                    reason or "This role can't be added.",
+                )
+            )
+            return
+
+        created = await self.bot.db.upsert_perk_role(ctx.guild.id, clean_name, role.id)
+        verb = "Bound" if created else "Updated"
+        primary = (await self.bot.db.get_prefixes_ordered(ctx.guild.id))[0]
+        await ctx.send(
+            embed=success_embed(
+                f"Perk Role {verb}",
+                (
+                    f"{verb} `{clean_name}` -> {role.mention}.\n"
+                    f"Authorized staff can now toggle it with `{primary}{clean_name} @user` "
+                    f"(or `/grant` / `/revoke`)."
                 ),
-                ephemeral=True,
             )
-            return
-
-        if role.is_default() or role.managed:
-            await interaction.response.send_message(
-                embed=_config_embed(
-                    "Invalid Role",
-                    f"{role.mention} cannot be assigned as a perk role (managed or `@everyone`).",
-                    discord.Color.red(),
-                ),
-                ephemeral=True,
-            )
-            return
-
-        created = await self.bot.db.upsert_perk_role(guild.id, clean_name, role.id)
-        verb = "Added" if created else "Updated"
-        desc = f"{verb} perk **{clean_name}** -> {role.mention}."
-
-        if guild.me.top_role <= role:
-            desc += (
-                f"\n\n**Heads up:** Dhwani's highest role ({guild.me.top_role.mention}) "
-                f"is currently below {role.mention}. Move Dhwani's role higher before using `/grant`."
-            )
-
-        await interaction.response.send_message(
-            embed=_config_embed(f"Perk Role {verb}", desc, discord.Color.green()),
-            ephemeral=True,
         )
 
-    @app_commands.command(
+    @commands.hybrid_command(
         name="remove-perk",
-        description="Remove a configured perk role alias from this server.",
+        description="Remove a bound perk role alias from this server.",
     )
-    @app_commands.describe(name="The perk role alias to remove.")
+    @commands.guild_only()
+    @app_commands.describe(name="The perk alias to remove.")
     @app_commands.autocomplete(name=_perk_name_autocomplete)
     async def remove_perk(
-        self, interaction: discord.Interaction, name: str
+        self, ctx: commands.Context[ShaantiNivasBot], name: str
     ) -> None:
-        guild = interaction.guild
-        if guild is None:
+        if not await self._require_bot_admin(ctx) or ctx.guild is None:
             return
 
-        clean_name = name.strip()
-        removed = await self.bot.db.remove_perk_role(guild.id, clean_name)
+        clean_name = name.strip().lower()
+        removed = await self.bot.db.remove_perk_role(ctx.guild.id, clean_name)
         if removed:
-            await interaction.response.send_message(
-                embed=_config_embed(
-                    "Perk Role Removed",
-                    f"Removed perk **{clean_name}** from **{guild.name}**.",
-                    discord.Color.green(),
-                ),
-                ephemeral=True,
+            await ctx.send(
+                embed=success_embed(
+                    "Perk Removed",
+                    f"Removed perk alias `{clean_name}` from **{ctx.guild.name}**.",
+                )
             )
         else:
-            await interaction.response.send_message(
-                embed=_config_embed(
+            await ctx.send(
+                embed=error_embed(
                     "Perk Not Found",
-                    f"No perk named **{clean_name}** is configured in **{guild.name}**.",
-                    discord.Color.orange(),
-                ),
-                ephemeral=True,
+                    f"No perk alias named `{clean_name}` exists in **{ctx.guild.name}**.",
+                )
             )
 
-    @app_commands.command(
-        name="add-staff",
-        description="Authorize a role to use /grant and /revoke.",
-    )
-    @app_commands.describe(role="The staff role to authorize.")
-    async def add_staff(
-        self, interaction: discord.Interaction, role: discord.Role
-    ) -> None:
-        await self._toggle_role_entry(
-            interaction,
-            role,
-            adding=True,
-            label="Staff Role",
-            db_action=self.bot.db.add_staff_role,
-        )
-
-    @app_commands.command(
-        name="remove-staff",
-        description="Revoke /grant and /revoke access from a staff role.",
-    )
-    @app_commands.describe(role="The staff role to remove.")
-    async def remove_staff(
-        self, interaction: discord.Interaction, role: discord.Role
-    ) -> None:
-        await self._toggle_role_entry(
-            interaction,
-            role,
-            adding=False,
-            label="Staff Role",
-            db_action=self.bot.db.remove_staff_role,
-        )
-
-    @app_commands.command(
-        name="add-chat-channel",
-        description="Allow Dhwani to chat naturally in a channel without @mentions.",
-    )
-    @app_commands.describe(channel="The text channel to enable auto-chat in.")
-    async def add_chat_channel(
-        self, interaction: discord.Interaction, channel: discord.TextChannel
-    ) -> None:
-        guild = interaction.guild
-        if guild is None:
-            return
-
-        added = await self.bot.db.add_chat_channel(guild.id, channel.id)
-        if not added:
-            await interaction.response.send_message(
-                embed=_config_embed(
-                    "Already Enabled",
-                    f"Dhwani is already set to chat freely in {channel.mention}.",
-                    discord.Color.orange(),
-                ),
-                ephemeral=True,
-            )
-            return
-
-        perms = channel.permissions_for(guild.me)
-        desc = f"Dhwani will now reply naturally in {channel.mention}."
-        if not perms.view_channel or not perms.send_messages:
-            desc += (
-                "\n\n**Heads up:** Dhwani needs **View Channel** and **Send Messages** "
-                f"permissions in {channel.mention}."
-            )
-
-        await interaction.response.send_message(
-            embed=_config_embed("Chat Channel Added", desc, discord.Color.green()),
-            ephemeral=True,
-        )
-
-    @app_commands.command(
-        name="remove-chat-channel",
-        description="Stop Dhwani from auto-replying in a channel (mentions/replies still work).",
-    )
-    @app_commands.describe(channel="The text channel to remove from auto-chat.")
-    async def remove_chat_channel(
-        self, interaction: discord.Interaction, channel: discord.TextChannel
-    ) -> None:
-        guild = interaction.guild
-        if guild is None:
-            return
-
-        removed = await self.bot.db.remove_chat_channel(guild.id, channel.id)
-        if removed:
-            await interaction.response.send_message(
-                embed=_config_embed(
-                    "Chat Channel Removed",
-                    f"Dhwani will no longer auto-reply in {channel.mention}.",
-                    discord.Color.green(),
-                ),
-                ephemeral=True,
-            )
-        else:
-            await interaction.response.send_message(
-                embed=_config_embed(
-                    "Not Found",
-                    f"{channel.mention} was not configured as an AI chat channel.",
-                    discord.Color.orange(),
-                ),
-                ephemeral=True,
-            )
-
-    @app_commands.command(
-        name="add-admin",
-        description="Grant Dhwani Bot Admin access (manage /config) to a role.",
-    )
-    @app_commands.describe(role="The role to grant Dhwani Bot Admin access.")
-    async def add_admin(
-        self, interaction: discord.Interaction, role: discord.Role
-    ) -> None:
-        await self._toggle_role_entry(
-            interaction,
-            role,
-            adding=True,
-            label="Bot Admin Role",
-            db_action=lambda gid, rid: self.bot.db.add_bot_admin(gid, rid, "role"),
-        )
-
-    @app_commands.command(
-        name="remove-admin",
-        description="Revoke Dhwani Bot Admin access from a role.",
-    )
-    @app_commands.describe(role="The role to remove from Dhwani Bot Admins.")
-    async def remove_admin(
-        self, interaction: discord.Interaction, role: discord.Role
-    ) -> None:
-        await self._toggle_role_entry(
-            interaction,
-            role,
-            adding=False,
-            label="Bot Admin Role",
-            db_action=lambda gid, rid: self.bot.db.remove_bot_admin(gid, rid, "role"),
-        )
-
-    @app_commands.command(
-        name="view",
+    @commands.hybrid_command(
+        name="config",
         description="View all Dhwani settings configured for this server.",
     )
-    async def view(self, interaction: discord.Interaction) -> None:
-        guild = interaction.guild
-        if guild is None:
+    @commands.guild_only()
+    async def view_config(self, ctx: commands.Context[ShaantiNivasBot]) -> None:
+        if not await self._require_bot_admin(ctx) or ctx.guild is None:
             return
 
+        guild = ctx.guild
         settings = await self.bot.db.get_guild_settings(guild.id)
 
         def _fmt_role(role_id: int) -> str:
@@ -378,53 +466,50 @@ class SetupCog(
             channel = guild.get_channel(channel_id)
             return channel.mention if channel else f"`Deleted Channel ({channel_id})`"
 
+        prefix_text = ", ".join(f"`{p}`" for p in settings.prefixes)
         staff_text = (
             ", ".join(_fmt_role(rid) for rid in settings.staff_roles)
             if settings.staff_roles
-            else "None configured — use `/config add-staff`"
+            else "None configured"
         )
         perk_text = (
             "\n".join(
-                f"• **{alias}** -> {_fmt_role(rid)}"
+                f"• `{alias}` -> {_fmt_role(rid)}"
                 for alias, rid in settings.perk_roles.items()
             )
             if settings.perk_roles
-            else "None configured — use `/config add-perk`"
+            else "None configured"
         )
         chat_text = (
             ", ".join(_fmt_channel(cid) for cid in settings.chat_channels)
             if settings.chat_channels
             else "None (responds to `@mentions` and replies only)"
         )
-
-        admin_parts = [_fmt_role(rid) for rid in settings.admin_roles]
-        admin_parts.extend(f"<@{uid}>" for uid in settings.admin_users)
         admin_text = (
-            ", ".join(admin_parts)
-            if admin_parts
-            else "None extra (Server Administrators & Bot Owner always allowed)"
+            ", ".join(f"<@{uid}>" for uid in settings.bot_admins)
+            if settings.bot_admins
+            else "None extra (Server Owner & Bot Owner always allowed)"
         )
 
-        embed = _config_embed(
-            f"Dhwani Settings — {guild.name}",
+        embed = info_embed(
+            f"Dhwani Configuration — {guild.name}",
             "All settings below are isolated to this server.",
-            discord.Color.blurple(),
+            footer="Dhwani • Server Configuration",
         )
-        embed.add_field(name="Staff Roles (/grant, /revoke)", value=staff_text, inline=False)
-        embed.add_field(name="Perk Roles", value=perk_text, inline=False)
-        embed.add_field(name="AI Auto-Chat Channels", value=chat_text, inline=False)
+        embed.add_field(name="Prefixes", value=prefix_text, inline=False)
         embed.add_field(name="Bot Admins", value=admin_text, inline=False)
+        embed.add_field(name="Staff Roles", value=staff_text, inline=False)
+        embed.add_field(name="Perk Roles", value=perk_text, inline=False)
+        embed.add_field(name="Activated AI Channels", value=chat_text, inline=False)
+        embed.add_field(
+            name="24/7 Music Mode",
+            value="Enabled" if settings.always_on_247 else "Disabled",
+            inline=True,
+        )
 
-        if settings.perk_roles and not guild.me.guild_permissions.manage_roles:
-            embed.add_field(
-                name="Permission Warning",
-                value="Dhwani is missing **Manage Roles** permission in this server.",
-                inline=False,
-            )
-
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await ctx.send(embed=embed)
 
 
 async def setup(bot: ShaantiNivasBot) -> None:
-    """Register the SetupCog with the bot."""
+    """Register SetupCog with the bot."""
     await bot.add_cog(SetupCog(bot))

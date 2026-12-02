@@ -11,7 +11,8 @@ from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 
-from database import Database
+from database import DEFAULT_PREFIX, Database
+from utils.embeds import error_embed, info_embed
 
 BOT_NAME = "Dhwani"
 
@@ -35,6 +36,14 @@ def _configure_logging() -> None:
     )
 
 
+async def _resolve_prefix(
+    bot: ShaantiNivasBot, message: discord.Message
+) -> list[str]:
+    if message.guild is None:
+        return [DEFAULT_PREFIX]
+    return await bot.db.get_prefixes(message.guild.id)
+
+
 class ShaantiNivasBot(commands.Bot):
     """Dhwani — multi-server modular Discord bot with per-guild SQLite configuration."""
 
@@ -46,7 +55,7 @@ class ShaantiNivasBot(commands.Bot):
         intents.members = True
 
         super().__init__(
-            command_prefix=commands.when_mentioned,
+            command_prefix=_resolve_prefix,  # type: ignore[arg-type]
             intents=intents,
             help_command=None,
         )
@@ -58,52 +67,71 @@ class ShaantiNivasBot(commands.Bot):
         self._register_core_commands()
 
     def _register_core_commands(self) -> None:
-        @self.tree.command(
+        @self.hybrid_command(
+            name="ping",
+            description="Check if Dhwani is online and show WebSocket latency.",
+        )
+        async def ping_command(ctx: commands.Context[ShaantiNivasBot]) -> None:
+            latency_ms = round(self.latency * 1000)
+            await ctx.send(f"Pong! Dhwani is online ({latency_ms}ms)")
+
+        @self.hybrid_command(
             name="help",
             description="See everything Dhwani can do in this server.",
         )
-        async def help_command(interaction: discord.Interaction) -> None:
-            server_label = (
-                interaction.guild.name if interaction.guild else "this server"
-            )
-            embed = discord.Embed(
-                title=f"{self.bot_name} — Command Guide",
-                description=(
-                    f"Hey! I'm **{self.bot_name}**, hanging out in **{server_label}**. "
-                    "Here's what I can do:"
+        async def help_command(ctx: commands.Context[ShaantiNivasBot]) -> None:
+            if ctx.guild is not None:
+                prefixes = await self.db.get_prefixes_ordered(ctx.guild.id)
+                primary = prefixes[0]
+                prefix_display = ", ".join(f"`{p}`" for p in prefixes)
+                server_label = ctx.guild.name
+            else:
+                primary = DEFAULT_PREFIX
+                prefix_display = f"`{DEFAULT_PREFIX}`"
+                server_label = "Discord"
+
+            embed = info_embed(
+                f"{self.bot_name} — Command Guide",
+                (
+                    f"Hey! I'm **{self.bot_name}**, hanging out in **{server_label}**.\n"
+                    f"Active prefixes: {prefix_display} (or use `/` slash commands)"
                 ),
-                color=discord.Color.blurple(),
+                footer=f"{self.bot_name} • {server_label}",
             )
             embed.add_field(
-                name="Music",
+                name="Music & Voice",
                 value=(
-                    "`/play <query_or_url>` — Play YouTube or Spotify tracks/playlists\n"
-                    "`/pause` • `/resume` • `/skip` • `/queue` • `/stop`"
+                    f"`{primary}join` • `{primary}247` • `{primary}play <query/url>`\n"
+                    f"`{primary}pause` • `{primary}resume` • `{primary}skip` • `{primary}queue` • `{primary}stop`"
                 ),
                 inline=False,
             )
             embed.add_field(
                 name="Perk Roles (Staff)",
-                value="`/grant <member> <role>` • `/revoke <member> <role>`",
-                inline=False,
-            )
-            embed.add_field(
-                name="Server Setup (Admins)",
                 value=(
-                    "`/config view` • `/config add-perk` • `/config remove-perk`\n"
-                    "`/config add-staff` • `/config remove-staff`\n"
-                    "`/config add-chat-channel` • `/config remove-chat-channel`\n"
-                    "`/config add-admin` • `/config remove-admin`"
+                    f"`{primary}<perk> @user` (toggle) • `{primary}grant @user <perk>` • `{primary}revoke @user <perk>`"
                 ),
                 inline=False,
             )
             embed.add_field(
-                name="Chat",
-                value="Mention me, reply to my messages, or chat in channels enabled via `/config add-chat-channel`.",
+                name="Server Setup (Admins / Owner)",
+                value=(
+                    f"`{primary}set prefix <p>` • `{primary}add prefix <p>` • `{primary}remove prefix <p>` • `{primary}list prefix`\n"
+                    f"`{primary}staff @role` • `{primary}perk <name> @role` • `{primary}remove-perk <name>`\n"
+                    f"`{primary}activate [#channel]` • `{primary}disable [#channel]` • `{primary}config`\n"
+                    f"`{primary}add-admin @user` • `{primary}remove-admin @user` *(Server Owner only)*"
+                ),
                 inline=False,
             )
-            embed.set_footer(text=f"{self.bot_name} • {server_label}")
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            embed.add_field(
+                name="AI Chat & Utility",
+                value=(
+                    f"Mention me, reply to me, or chat in `{primary}activate` channels.\n"
+                    f"`{primary}ping` — Check bot latency"
+                ),
+                inline=False,
+            )
+            await ctx.send(embed=embed)
 
     async def set_default_presence(self) -> None:
         """Set Dhwani's default listening status."""
@@ -168,12 +196,59 @@ class ShaantiNivasBot(commands.Bot):
         )
         await self.set_default_presence()
 
+    async def on_command_error(
+        self,
+        ctx: commands.Context[ShaantiNivasBot],
+        error: commands.CommandError,
+    ) -> None:
+        """Global public error handler for prefix and hybrid commands."""
+        # Ignore unknown commands so dynamic ?<perk> @user toggles do not trigger errors.
+        if isinstance(error, commands.CommandNotFound):
+            return
+
+        orig = getattr(error, "original", error)
+        if isinstance(error, commands.NoPrivateMessage):
+            message = "This command can only be used inside a server."
+        elif isinstance(error, commands.MissingRequiredArgument):
+            message = f"Missing required argument: `{error.param.name}`."
+        elif isinstance(error, commands.BadArgument):
+            message = f"Invalid argument: {error}"
+        elif isinstance(error, commands.MissingPermissions):
+            missing = ", ".join(error.missing_permissions)
+            message = f"You are missing required permission(s): `{missing}`."
+        elif isinstance(error, commands.BotMissingPermissions):
+            missing = ", ".join(error.missing_permissions)
+            message = f"{self.bot_name} is missing required permission(s): `{missing}`."
+        elif isinstance(error, commands.CommandOnCooldown):
+            message = f"Slow down! Try again in `{error.retry_after:.1f}s`."
+        elif isinstance(error, commands.CheckFailure):
+            message = str(error) or "You do not meet the requirements to run this command."
+        else:
+            logger.error(
+                "Dhwani unhandled prefix command error in '%s'",
+                ctx.command.qualified_name if ctx.command else "unknown",
+                exc_info=orig,
+            )
+            message = f"{self.bot_name} ran into an unexpected error while running that command."
+
+        footer_scope = ctx.guild.name if ctx.guild else "DM"
+        try:
+            await ctx.send(
+                embed=error_embed(
+                    "Command Error",
+                    message,
+                    footer=f"{self.bot_name} • {footer_scope}",
+                )
+            )
+        except discord.HTTPException:
+            logger.debug("Could not send error response for command %s.", ctx.command)
+
     async def on_app_command_error(
         self,
         interaction: discord.Interaction,
         error: app_commands.AppCommandError,
     ) -> None:
-        """Global error handler for slash commands."""
+        """Global public error handler for slash commands."""
         if isinstance(error, app_commands.NoPrivateMessage):
             message = str(error) or "This command can only be used inside a server."
         elif isinstance(error, app_commands.MissingPermissions):
@@ -187,25 +262,24 @@ class ShaantiNivasBot(commands.Bot):
         elif isinstance(error, app_commands.CheckFailure):
             message = str(error) or "You do not meet the requirements to run this command."
         else:
-            logger.exception(
-                "Dhwani encountered an unhandled slash command error in '/%s': %s",
+            logger.error(
+                "Dhwani unhandled slash command error in '/%s'",
                 interaction.command.name if interaction.command else "unknown",
-                error,
+                exc_info=error,
             )
             message = f"{self.bot_name} ran into an unexpected error while running that command."
 
-        embed = discord.Embed(
-            title="Command Error",
-            description=message,
-            color=discord.Color.red(),
-        )
         footer_scope = interaction.guild.name if interaction.guild else "DM"
-        embed.set_footer(text=f"{self.bot_name} • {footer_scope}")
+        embed = error_embed(
+            "Command Error",
+            message,
+            footer=f"{self.bot_name} • {footer_scope}",
+        )
         try:
             if interaction.response.is_done():
-                await interaction.followup.send(embed=embed, ephemeral=True)
+                await interaction.followup.send(embed=embed)
             else:
-                await interaction.response.send_message(embed=embed, ephemeral=True)
+                await interaction.response.send_message(embed=embed)
         except discord.HTTPException:
             logger.debug("Could not send error response to interaction %s.", interaction.id)
 

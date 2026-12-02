@@ -1,26 +1,31 @@
 # Dhwani — Multi-Server Discord Bot
 
-**Dhwani** is a modular, multi-server Discord bot built with `discord.py` 2.x (`app_commands` + Cogs) and async SQLite (`aiosqlite`) persistence. Every server is completely isolated and configured directly inside Discord using `/config` slash commands—no manual JSON or code edits required.
+**Dhwani** is a modular, multi-server Discord bot built with `discord.py` 2.x (`commands.hybrid_command` + Cogs) and async SQLite (`aiosqlite`) persistence. Every server is isolated in `data/dhwani.db` and configured directly in Discord—no manual JSON or code edits required.
 
-## Features
+## Highlights
 
-1. **In-Discord Server Configuration (`cogs/setup.py` + `database.py`)**
-   - `/config` command group restricted to **Server Administrators**, configured **Dhwani Bot Admins**, or the **Bot Owner**.
-   - All settings are stored per `guild_id` in `data/dhwani.db` (auto-created on startup).
-   - Configure perk roles, staff roles, AI auto-chat channels, and Bot Admin roles directly in Discord, and inspect everything anytime with `/config view`.
-2. **Custom Perk Role System (`cogs/roles.py`)**
-   - `/grant <member> <role>` and `/revoke <member> <role>` with **dynamic per-server autocomplete** backed by SQLite.
-   - Allows designated staff roles to assign/remove perk roles (e.g., `Media`, `GIF`, `React`) **without** Discord's native `Manage Roles` permission.
-   - Verifies staff authorization and Dhwani's role hierarchy before modifying roles, replying with clean ephemeral embeds.
-3. **YouTube + Spotify Music Player (`cogs/music.py`)**
-   - `/play`, `/pause`, `/resume`, `/skip`, `/queue`, `/stop` with strictly per-server queues, voice clients, and 5-minute inactivity timers.
-   - Streams YouTube URLs, playlists, and search queries via `yt-dlp` + `FFmpeg`.
-   - Resolves Spotify track/album/playlist metadata via `spotipy` and lazily streams matching YouTube audio at playback time.
-   - Dynamically updates Dhwani's Discord status to `Listening to <track>` while playing and reverts to `Listening to Shaanti Nivas` when idle.
-4. **Dhwani AI Persona (`cogs/chat.py` + `persona.txt` + `utils/llm.py`)**
-   - Swappable LLM provider via `.env`: **Groq** (`llama-3.3-70b-versatile`) or **Google Gemini** (`gemini-2.5-flash`).
-   - Loads Dhwani's server-agnostic character prompt from `persona.txt` (auto-reloaded on file edits) and injects the current server's name, `#channel`, and speaker context dynamically.
-   - Responds on `@mention`, replies to Dhwani, or in channels added via `/config add-chat-channel`, with rolling 10-message memory isolated per `(guild_id, channel_id)`.
+1. **Dynamic Prefixes & Hybrid Commands (`main.py`, `cogs/setup.py`)**
+   - Supports **both** prefix commands (default `?`) and `/` slash commands.
+   - Up to **3 custom prefixes per server** (`?set prefix`, `?add prefix`, `?remove prefix`, `?list prefix`).
+2. **Consistent Public Embeds (`utils/embeds.py`)**
+   - All command responses are public in the channel (except `?ping` / `/ping`, which replies in plain text with WebSocket latency):
+     - **Green** (`0x2ECC71`): Success
+     - **Red** (`0xE74C3C`): Errors & warnings
+     - **Blue** (`0x3498DB`): Info, lists & status
+     - **Yellow** (`0xF1C40F`): Toggles & neutral prompts
+3. **Simplified Admin, Staff & Safe Perk Roles (`cogs/setup.py`, `cogs/roles.py`)**
+   - **Server Owner** (and Bot Owner) automatically have full Bot Admin and Staff access.
+   - Only the **Server Owner** (or Bot Owner) can run `?add-admin @user` and `?remove-admin @user`.
+   - `?staff @role` toggles authorized Staff roles.
+   - `?perk <name> @role` binds a short alias (e.g. `?perk media @Media`) and **blocks** roles equal/above Dhwani's highest role or with dangerous permissions (`administrator`, `manage_guild`, `manage_roles`, `manage_channels`, `ban_members`, `kick_members`, `manage_webhooks`).
+   - Authorized Staff can toggle perks with `?<perk-name> @user` (e.g. `?media @user`) or `/grant` & `/revoke` with per-server autocomplete.
+4. **AI Chatbot (`cogs/chat.py`, `persona.txt`, `utils/llm.py`)**
+   - Supports **Groq** (`llama-3.3-70b-versatile`) and **Google Gemini** (`gemini-2.5-flash`) via `.env`.
+   - Replies when `@mentioned`/replied to anywhere, or naturally in channels enabled with `/activate #channel` (`?activate`) and turned off with `/disable #channel` (`?disable`).
+   - Uses `persona.txt` with Unicode emojis, occasional reactions/stickers, and rare Tenor GIFs (only when `TENOR_API_KEY` is configured).
+5. **Music Player & 24/7 VC (`cogs/music.py`)**
+   - Hybrid prefix + slash commands: `?join`, `?247`, `?play`, `?pause`, `?resume`, `?skip`, `?queue`, `?stop`.
+   - YouTube (`yt-dlp` + `FFmpegPCMAudio` with reconnect options) and Spotify (`spotipy`) support, plus 24/7 mode persisted per guild.
 
 ---
 
@@ -28,89 +33,54 @@
 
 ```text
 .
-├── main.py                # Dhwani entrypoint, intents, SQLite init, presence, /help
-├── database.py            # Async SQLite (aiosqlite) per-guild configuration store
+├── main.py                # Dhwani entrypoint, dynamic prefix loader, ?ping, ?help
+├── database.py            # Async SQLite (aiosqlite) per-guild storage
 ├── cogs/
-│   ├── setup.py           # /config slash command group for server admins
-│   ├── roles.py           # /grant and /revoke with dynamic per-guild autocomplete
-│   ├── music.py           # Multi-server YouTube + Spotify voice music player
-│   └── chat.py            # Multi-server AI chatbot loading persona.txt
+│   ├── setup.py           # Prefix, Bot Admin, Staff, Perk & ?config commands
+│   ├── roles.py           # ?<perk> @user toggle + /grant & /revoke autocomplete
+│   ├── music.py           # Multi-server YouTube + Spotify music player + ?join / ?247
+│   └── chat.py            # Multi-server AI chatbot + /activate /disable
 ├── utils/
+│   ├── embeds.py          # Standardized Green/Red/Blue/Yellow embed helpers
+│   ├── permissions.py     # Owner/Admin/Staff & dangerous role-safety checks
 │   └── llm.py             # Abstracted Groq / Gemini async LLM client
-├── persona.txt            # Dhwani's editable AI character & style prompt
+├── persona.txt            # Dhwani's editable AI personality prompt
 ├── data/                  # Auto-created at runtime for dhwani.db (gitignored)
 ├── .env.example           # Environment variable template
-├── requirements.txt       # Python dependencies
+├── requirements.txt       # Python dependencies (includes PyNaCl & aiosqlite)
 ├── Dockerfile             # Container image with FFmpeg & Opus pre-installed
 └── README.md
 ```
 
 ---
 
-## 1. Discord Bot Setup
+## Setup & Running
 
-1. Open the [Discord Developer Portal](https://discord.com/developers/applications) and create a **New Application**.
-2. Go to the **Bot** tab:
-   - Copy your bot token for `.env` (`DISCORD_TOKEN`).
-   - Enable **Privileged Gateway Intents**:
-     - **Server Members Intent** (`members = True`)
-     - **Message Content Intent** (`message_content = True`)
-3. Go to **OAuth2 -> URL Generator**:
-   - **Scopes**: `bot`, `applications.commands`
-   - **Bot Permissions**:
-     - `Manage Roles` (required for `/grant` and `/revoke`)
-     - `View Channels`, `Send Messages`, `Embed Links`, `Read Message History`
-     - `Connect`, `Speak` (required for voice playback)
-4. Invite Dhwani to any server where you want to use her.
-5. **Role Hierarchy Reminder**: In each server's **Server Settings -> Roles**, drag Dhwani's role **above** any perk roles you plan to assign with `/grant`.
+### 1. Discord Developer Portal
+1. Create an application and copy the Bot Token into `.env` (`DISCORD_TOKEN`).
+2. Under **Bot -> Privileged Gateway Intents**, enable **Server Members Intent** and **Message Content Intent**.
+3. Invite Dhwani with scopes `bot` + `applications.commands` and permissions: `Manage Roles`, `View Channels`, `Send Messages`, `Embed Links`, `Add Reactions`, `Read Message History`, `Connect`, `Speak`.
+4. Drag Dhwani's role above any perk roles she needs to manage.
 
----
-
-## 2. Environment Variables (`.env`)
-
-Copy `.env.example` to `.env`:
-
+### 2. Environment Variables (`.env`)
 ```bash
 cp .env.example .env
 ```
+Fill in `DISCORD_TOKEN`, `SPOTIPY_CLIENT_ID`/`SPOTIPY_CLIENT_SECRET`, `LLM_PROVIDER` (`groq` or `gemini`), the corresponding API key, and optionally `TENOR_API_KEY`.
 
-Configure:
-- `DISCORD_TOKEN`: Required bot token.
-- `SPOTIPY_CLIENT_ID` & `SPOTIPY_CLIENT_SECRET`: From [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) (for Spotify links in `/play`).
-- `LLM_PROVIDER`: `groq` (default) or `gemini`.
-  - **Groq**: Set `GROQ_API_KEY` from [Groq Console](https://console.groq.com/) (`GROQ_MODEL=llama-3.3-70b-versatile`).
-  - **Gemini**: Set `GEMINI_API_KEY` from [Google AI Studio](https://aistudio.google.com/) (`GEMINI_MODEL=gemini-2.5-flash`).
+### 3. Run Locally or via Docker
+**Locally (Python 3.11+ with `ffmpeg` on `PATH`):**
+```bash
+python -m venv .venv
+# Windows PowerShell: .venv\Scripts\Activate.ps1
+# Linux/macOS: source .venv/bin/activate
+pip install -r requirements.txt
+python main.py
+```
 
----
-
-## 3. Running the Bot
-
-### Option A: Run Locally (Python 3.11+)
-
-1. Install **FFmpeg** on your system (`winget install Gyan.FFmpeg` on Windows, `brew install ffmpeg` on macOS, or `sudo apt install -y ffmpeg libopus0` on Ubuntu/Debian).
-2. Create a virtual environment and install dependencies:
-   ```bash
-   python -m venv .venv
-   # Windows PowerShell:
-   .venv\Scripts\Activate.ps1
-   # Linux/macOS:
-   source .venv/bin/activate
-
-   pip install -r requirements.txt
-   ```
-3. Start Dhwani:
-   ```bash
-   python main.py
-   ```
-   `data/dhwani.db` will be created automatically on first run.
-
-### Option B: Run with Docker (VPS / Container Host)
-
-Mount `/app/data` so your per-server SQLite settings persist across container rebuilds:
-
+**Docker:**
 ```bash
 docker build -t dhwani-bot .
-
 docker run -d \
   --name dhwani-bot \
   --restart unless-stopped \
@@ -120,49 +90,27 @@ docker run -d \
   dhwani-bot
 ```
 
-View logs:
-```bash
-docker logs -f dhwani-bot
-```
-
 ---
 
-## 4. In-Discord Server Setup (`/config`)
-
-Once Dhwani is online in a server, a **Server Administrator** (or the **Bot Owner**) can configure that server directly in Discord:
-
-1. **Add perk roles** for `/grant` and `/revoke`:
-   - `/config add-perk name:Media role:@Media`
-   - `/config add-perk name:GIF role:@GIF`
-   - `/config add-perk name:React role:@React`
-2. **Authorize staff roles** who can run `/grant` and `/revoke` (without needing Discord's `Manage Roles` permission):
-   - `/config add-staff role:@Moderator`
-3. **Enable AI auto-chat channels** (optional—mentions and replies work everywhere):
-   - `/config add-chat-channel channel:#ai-lounge`
-4. **Delegate Dhwani Admin access** (optional):
-   - `/config add-admin role:@HeadMod`
-5. **Inspect current server settings**:
-   - `/config view`
-
----
-
-## Slash Command Reference
+## Command Reference
 
 | Command | Who Can Use | Description |
 | :--- | :--- | :--- |
-| `/help` | Everyone | Show Dhwani's command overview |
-| `/config add-perk <name> <role>` | Server Admin / Bot Admin / Owner | Add or update a perk role alias |
-| `/config remove-perk <name>` | Server Admin / Bot Admin / Owner | Remove a perk role alias |
-| `/config add-staff <role>` | Server Admin / Bot Admin / Owner | Authorize a staff role for `/grant` & `/revoke` |
-| `/config remove-staff <role>` | Server Admin / Bot Admin / Owner | Remove a staff role |
-| `/config add-chat-channel <channel>` | Server Admin / Bot Admin / Owner | Enable auto-chat in a channel |
-| `/config remove-chat-channel <channel>` | Server Admin / Bot Admin / Owner | Disable auto-chat in a channel |
-| `/config add-admin <role>` | Server Admin / Bot Admin / Owner | Grant Dhwani `/config` access to a role |
-| `/config remove-admin <role>` | Server Admin / Bot Admin / Owner | Revoke Dhwani `/config` access from a role |
-| `/config view` | Server Admin / Bot Admin / Owner | View all settings for this server |
-| `/grant <member> <role>` | Configured Staff Roles | Grant a perk role (with per-server autocomplete) |
-| `/revoke <member> <role>` | Configured Staff Roles | Revoke a perk role (with per-server autocomplete) |
-| `/play <query>` | Voice Members | Play YouTube URL/search/playlist or Spotify link |
-| `/pause` / `/resume` | Voice Members | Pause or resume playback |
-| `/skip` / `/stop` | Voice Members | Skip track or stop & disconnect |
-| `/queue` | Server Members | Show the current server's music queue |
+| `?ping` / `/ping` | Everyone | Plain-text online & latency check |
+| `?help` / `/help` | Everyone | Show command guide |
+| `?add-admin @user` | Server Owner / Bot Owner | Grant Dhwani Bot Admin access |
+| `?remove-admin @user` | Server Owner / Bot Owner | Revoke Dhwani Bot Admin access |
+| `?set prefix <p>` | Server Owner / Bot Admins | Replace primary prefix |
+| `?add prefix <p>` | Server Owner / Bot Admins | Add an extra prefix (max 3) |
+| `?remove prefix <p>` | Server Owner / Bot Admins | Remove a prefix (min 1 must remain) |
+| `?list prefix` | Server Owner / Bot Admins | List active server prefixes |
+| `?staff @role` | Server Owner / Bot Admins | Toggle a role as Staff |
+| `?perk <name> @role` | Server Owner / Bot Admins | Bind a safe perk role alias |
+| `?remove-perk <name>` | Server Owner / Bot Admins | Remove a perk role alias |
+| `?activate [#channel]` | Server Owner / Bot Admins | Enable auto-chat in a channel |
+| `?disable [#channel]` | Server Owner / Bot Admins | Disable auto-chat in a channel |
+| `?config` | Server Owner / Bot Admins | View all server settings |
+| `?<perk> @user` | Staff / Bot Admins / Owner | Toggle a perk role on a user |
+| `?grant` / `?revoke` | Staff / Bot Admins / Owner | Grant or revoke a perk role |
+| `?join` / `?247` | Voice Members | Join VC / toggle 24/7 stay mode |
+| `?play`, `?pause`, `?resume`, `?skip`, `?queue`, `?stop` | Voice Members | Playback & queue controls |
