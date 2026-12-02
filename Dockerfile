@@ -16,7 +16,8 @@ RUN pip install --upgrade pip && pip install -r requirements.txt
 
 COPY . .
 
-RUN useradd --create-home --shell /bin/bash botuser \
+RUN mkdir -p /app/data \
+    && useradd --create-home --shell /bin/bash botuser \
     && chown -R botuser:botuser /app
 USER botuser
 

@@ -23,6 +23,21 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("dhwani.music")
 
+
+def _positive_env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+INACTIVITY_TIMEOUT_SECONDS = _positive_env_int("MUSIC_INACTIVITY_TIMEOUT", 300)
+MAX_QUEUE_SIZE = _positive_env_int("MUSIC_MAX_QUEUE_SIZE", 100)
+
 SPOTIFY_URL_RE = re.compile(
     r"(?:https?://open\.spotify\.com/(?:intl-[a-z]{2}/)?(track|playlist|album)/([A-Za-z0-9]+)|spotify:(track|playlist|album):([A-Za-z0-9]+))"
 )
@@ -199,7 +214,7 @@ class MusicCog(commands.Cog, name="Music"):
     def _schedule_inactivity_disconnect(self, guild_id: int) -> None:
         state = self._get_state(guild_id)
         self._cancel_inactivity_timer(state)
-        timeout = self.bot.config.music.inactivity_timeout_seconds
+        timeout = INACTIVITY_TIMEOUT_SECONDS
 
         async def _disconnect_after_idle() -> None:
             try:
@@ -290,7 +305,7 @@ class MusicCog(commands.Cog, name="Music"):
         self, kind: str, item_id: str, requester: discord.abc.User
     ) -> list[Track]:
         sp = self._get_spotify()
-        max_items = self.bot.config.music.max_queue_size
+        max_items = MAX_QUEUE_SIZE
 
         def _fetch() -> list[Track]:
             tracks: list[Track] = []
@@ -369,7 +384,7 @@ class MusicCog(commands.Cog, name="Music"):
         self, query_or_url: str, requester: discord.abc.User
     ) -> list[Track]:
         is_url = bool(URL_RE.match(query_or_url))
-        max_items = self.bot.config.music.max_queue_size
+        max_items = MAX_QUEUE_SIZE
 
         if is_url and ("list=" in query_or_url or "/playlist" in query_or_url):
             info = await self._extract_yt_info(query_or_url, flat_playlist=True)
@@ -634,7 +649,7 @@ class MusicCog(commands.Cog, name="Music"):
         if interaction.channel_id:
             state.text_channel_id = interaction.channel_id
 
-        max_queue = self.bot.config.music.max_queue_size
+        max_queue = MAX_QUEUE_SIZE
         remaining_slots = max_queue - len(state.queue)
         if remaining_slots <= 0:
             await interaction.followup.send(

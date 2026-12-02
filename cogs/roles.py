@@ -1,4 +1,4 @@
-"""Configurable custom role assignment cog (/grant and /revoke)."""
+"""Per-server custom role assignment cog (/grant and /revoke) with dynamic autocomplete."""
 
 from __future__ import annotations
 
@@ -9,30 +9,10 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils.config import ConfigError, load_config
-
 if TYPE_CHECKING:
     from main import ShaantiNivasBot
 
 logger = logging.getLogger("dhwani.roles")
-
-
-def _build_perk_role_choices() -> list[app_commands.Choice[str]]:
-    """Build slash command choices dynamically from config.json."""
-    try:
-        cfg = load_config()
-    except ConfigError as exc:
-        logger.warning("Dhwani could not load perk roles for choices: %s", exc)
-        return []
-
-    choices: list[app_commands.Choice[str]] = []
-    for label in cfg.roles.perk_roles:
-        # Discord enforces a maximum of 25 choices per parameter.
-        if len(choices) >= 25:
-            logger.warning("Dhwani found more than 25 perk roles; truncating choices.")
-            break
-        choices.append(app_commands.Choice(name=label[:100], value=label[:100]))
-    return choices
 
 
 def _error_embed(title: str, description: str) -> discord.Embed:
@@ -69,17 +49,19 @@ def _success_embed(
 
 
 class RolesCog(commands.Cog, name="Roles"):
-    """Allows authorized staff roles to grant/revoke perk roles without Manage Roles."""
+    """Allows authorized staff roles per server to grant/revoke perk roles."""
 
     def __init__(self, bot: ShaantiNivasBot) -> None:
         self.bot = bot
 
-    def _has_staff_access(self, invoker: discord.Member) -> tuple[bool, str | None]:
-        allowed_ids = set(self.bot.config.roles.allowed_staff_role_ids)
+    async def _has_staff_access(
+        self, guild_id: int, invoker: discord.Member
+    ) -> tuple[bool, str | None]:
+        allowed_ids = set(await self.bot.db.get_staff_roles(guild_id))
         if not allowed_ids:
             return (
                 False,
-                "No staff roles are configured in `config.json` (`roles.allowed_staff_role_ids`).",
+                "No staff roles are configured for this server yet. An admin can add one with `/config add-staff`.",
             )
         invoker_role_ids = {r.id for r in invoker.roles}
         if not (invoker_role_ids & allowed_ids):
@@ -89,11 +71,24 @@ class RolesCog(commands.Cog, name="Roles"):
             )
         return True, None
 
+    async def _perk_role_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        if interaction.guild_id is None:
+            return []
+        perks = await self.bot.db.get_perk_roles(interaction.guild_id)
+        needle = current.strip().lower()
+        return [
+            app_commands.Choice(name=alias[:100], value=alias[:100])
+            for alias in perks
+            if needle in alias.lower()
+        ][:25]
+
     async def _modify_perk_role(
         self,
         interaction: discord.Interaction,
         member: discord.Member,
-        role_choice: app_commands.Choice[str],
+        role_alias: str,
         action: Literal["grant", "revoke"],
     ) -> None:
         guild = interaction.guild
@@ -107,7 +102,9 @@ class RolesCog(commands.Cog, name="Roles"):
             )
             return
 
-        authorized, denial_reason = self._has_staff_access(interaction.user)
+        authorized, denial_reason = await self._has_staff_access(
+            guild.id, interaction.user
+        )
         if not authorized:
             await interaction.response.send_message(
                 embed=_error_embed("Permission Denied", denial_reason or "Access denied."),
@@ -115,24 +112,31 @@ class RolesCog(commands.Cog, name="Roles"):
             )
             return
 
-        role_label = role_choice.value
-        role_id = self.bot.config.roles.perk_roles.get(role_label, 0)
-        if role_id <= 0:
+        clean_alias = role_alias.strip()
+        perk_entry = await self.bot.db.get_perk_role(guild.id, clean_alias)
+        if perk_entry is None:
             await interaction.response.send_message(
                 embed=_error_embed(
-                    "Role Not Configured",
-                    f"The perk role **{role_label}** does not have a valid Role ID in `config.json`.",
+                    "Perk Not Configured",
+                    (
+                        f"**{clean_alias}** is not a configured perk role in **{guild.name}**. "
+                        "Use `/config add-perk` to configure perk roles."
+                    ),
                 ),
                 ephemeral=True,
             )
             return
 
+        canonical_alias, role_id = perk_entry
         target_role = guild.get_role(role_id)
         if target_role is None:
             await interaction.response.send_message(
                 embed=_error_embed(
                     "Role Not Found",
-                    f"Could not find role `{role_id}` (**{role_label}**) in **{guild.name}**.",
+                    (
+                        f"Could not find role `{role_id}` (**{canonical_alias}**) in **{guild.name}**. "
+                        "An admin can update it with `/config add-perk`."
+                    ),
                 ),
                 ephemeral=True,
             )
@@ -203,7 +207,7 @@ class RolesCog(commands.Cog, name="Roles"):
             await interaction.response.send_message(
                 embed=_error_embed(
                     "Permission Error",
-                    f"Discord rejected the role update for {target_role.mention}. Check my role position and permissions.",
+                    f"Discord rejected the role update for {target_role.mention}. Check Dhwani's role position and permissions.",
                 ),
                 ephemeral=True,
             )
@@ -245,12 +249,12 @@ class RolesCog(commands.Cog, name="Roles"):
         member="The member who should receive the perk role.",
         role="The perk role to grant.",
     )
-    @app_commands.choices(role=_build_perk_role_choices())
+    @app_commands.autocomplete(role=_perk_role_autocomplete)
     async def grant_role(
         self,
         interaction: discord.Interaction,
         member: discord.Member,
-        role: app_commands.Choice[str],
+        role: str,
     ) -> None:
         """Grant a configured perk role to a guild member."""
         await self._modify_perk_role(interaction, member, role, "grant")
@@ -264,12 +268,12 @@ class RolesCog(commands.Cog, name="Roles"):
         member="The member whose perk role should be removed.",
         role="The perk role to revoke.",
     )
-    @app_commands.choices(role=_build_perk_role_choices())
+    @app_commands.autocomplete(role=_perk_role_autocomplete)
     async def revoke_role(
         self,
         interaction: discord.Interaction,
         member: discord.Member,
-        role: app_commands.Choice[str],
+        role: str,
     ) -> None:
         """Revoke a configured perk role from a guild member."""
         await self._modify_perk_role(interaction, member, role, "revoke")

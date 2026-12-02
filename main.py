@@ -1,4 +1,4 @@
-"""Entrypoint for Dhwani, the modular Discord bot for Shanti Nivas."""
+"""Entrypoint for Dhwani, the multi-server modular Discord bot."""
 
 from __future__ import annotations
 
@@ -11,11 +11,12 @@ from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 
-from utils.config import BotConfig, ConfigError, load_config
+from database import Database
 
 BOT_NAME = "Dhwani"
 
 INITIAL_EXTENSIONS: tuple[str, ...] = (
+    "cogs.setup",
     "cogs.roles",
     "cogs.music",
     "cogs.chat",
@@ -35,11 +36,11 @@ def _configure_logging() -> None:
 
 
 class ShaantiNivasBot(commands.Bot):
-    """Dhwani — modular Discord bot for the Shaanti Nivas community server."""
+    """Dhwani — multi-server modular Discord bot with per-guild SQLite configuration."""
 
     bot_name: str = BOT_NAME
 
-    def __init__(self, config: BotConfig) -> None:
+    def __init__(self, db: Database) -> None:
         intents = discord.Intents.default()
         intents.message_content = True
         intents.members = True
@@ -49,21 +50,27 @@ class ShaantiNivasBot(commands.Bot):
             intents=intents,
             help_command=None,
         )
-        self.config = config
+        self.db = db
+        self.default_status_text = (
+            os.getenv("BOT_STATUS_TEXT", "Shaanti Nivas").strip() or "Shaanti Nivas"
+        )
         self.tree.on_error = self.on_app_command_error
         self._register_core_commands()
 
     def _register_core_commands(self) -> None:
         @self.tree.command(
             name="help",
-            description="See everything Dhwani can do in Shaanti Nivas.",
+            description="See everything Dhwani can do in this server.",
         )
         async def help_command(interaction: discord.Interaction) -> None:
+            server_label = (
+                interaction.guild.name if interaction.guild else "this server"
+            )
             embed = discord.Embed(
-                title=f"{self.bot_name} — {self.config.server_name} Guide",
+                title=f"{self.bot_name} — Command Guide",
                 description=(
-                    f"Hey! I'm **{self.bot_name}**, hanging out in **{self.config.server_name}**. "
-                    "Here's what I can help with:"
+                    f"Hey! I'm **{self.bot_name}**, hanging out in **{server_label}**. "
+                    "Here's what I can do:"
                 ),
                 color=discord.Color.blurple(),
             )
@@ -81,20 +88,28 @@ class ShaantiNivasBot(commands.Bot):
                 inline=False,
             )
             embed.add_field(
-                name="Chat",
+                name="Server Setup (Admins)",
                 value=(
-                    f"Mention me, reply to my messages, or drop a message in configured AI chat channels."
+                    "`/config view` • `/config add-perk` • `/config remove-perk`\n"
+                    "`/config add-staff` • `/config remove-staff`\n"
+                    "`/config add-chat-channel` • `/config remove-chat-channel`\n"
+                    "`/config add-admin` • `/config remove-admin`"
                 ),
                 inline=False,
             )
-            embed.set_footer(text=f"{self.bot_name} • {self.config.server_name}")
+            embed.add_field(
+                name="Chat",
+                value="Mention me, reply to my messages, or chat in channels enabled via `/config add-chat-channel`.",
+                inline=False,
+            )
+            embed.set_footer(text=f"{self.bot_name} • {server_label}")
             await interaction.response.send_message(embed=embed, ephemeral=True)
 
     async def set_default_presence(self) -> None:
-        """Set Dhwani's default status to Listening to Shaanti Nivas."""
+        """Set Dhwani's default listening status."""
         activity = discord.Activity(
             type=discord.ActivityType.listening,
-            name=self.config.server_name,
+            name=self.default_status_text,
         )
         await self.change_presence(status=discord.Status.online, activity=activity)
 
@@ -110,7 +125,9 @@ class ShaantiNivasBot(commands.Bot):
         await self.change_presence(status=discord.Status.online, activity=activity)
 
     async def setup_hook(self) -> None:
-        """Load all cogs and synchronize slash commands."""
+        """Initialize database, load all cogs, and synchronize slash commands."""
+        await self.db.connect()
+
         for extension in INITIAL_EXTENSIONS:
             try:
                 await self.load_extension(extension)
@@ -119,18 +136,26 @@ class ShaantiNivasBot(commands.Bot):
                 logger.exception("Dhwani failed to load extension: %s", extension)
                 raise
 
-        if self.config.guild_id:
-            guild_obj = discord.Object(id=self.config.guild_id)
+        dev_guild_raw = os.getenv("DEV_GUILD_ID", "").strip()
+        if dev_guild_raw.isdigit() and int(dev_guild_raw) > 0:
+            guild_obj = discord.Object(id=int(dev_guild_raw))
             self.tree.copy_global_to(guild=guild_obj)
             synced = await self.tree.sync(guild=guild_obj)
             logger.info(
-                "Dhwani synced %d slash command(s) to guild %s.",
+                "Dhwani synced %d slash command(s) to dev guild %s.",
                 len(synced),
-                self.config.guild_id,
+                dev_guild_raw,
             )
         else:
             synced = await self.tree.sync()
             logger.info("Dhwani synced %d global slash command(s).", len(synced))
+
+    async def close(self) -> None:
+        """Cleanly shut down Discord connection and SQLite database."""
+        try:
+            await super().close()
+        finally:
+            await self.db.close()
 
     async def on_ready(self) -> None:
         """Log connection readiness and set Dhwani's presence."""
@@ -150,7 +175,7 @@ class ShaantiNivasBot(commands.Bot):
     ) -> None:
         """Global error handler for slash commands."""
         if isinstance(error, app_commands.NoPrivateMessage):
-            message = "This command can only be used inside a server."
+            message = str(error) or "This command can only be used inside a server."
         elif isinstance(error, app_commands.MissingPermissions):
             missing = ", ".join(error.missing_permissions)
             message = f"You are missing required permission(s): `{missing}`."
@@ -160,7 +185,7 @@ class ShaantiNivasBot(commands.Bot):
         elif isinstance(error, app_commands.CommandOnCooldown):
             message = f"Slow down! Try again in `{error.retry_after:.1f}s`."
         elif isinstance(error, app_commands.CheckFailure):
-            message = "You do not meet the requirements to run this command."
+            message = str(error) or "You do not meet the requirements to run this command."
         else:
             logger.exception(
                 "Dhwani encountered an unhandled slash command error in '/%s': %s",
@@ -174,7 +199,8 @@ class ShaantiNivasBot(commands.Bot):
             description=message,
             color=discord.Color.red(),
         )
-        embed.set_footer(text=f"{self.bot_name} • {self.config.server_name}")
+        footer_scope = interaction.guild.name if interaction.guild else "DM"
+        embed.set_footer(text=f"{self.bot_name} • {footer_scope}")
         try:
             if interaction.response.is_done():
                 await interaction.followup.send(embed=embed, ephemeral=True)
@@ -188,7 +214,7 @@ DhwaniBot = ShaantiNivasBot
 
 
 def main() -> int:
-    """Initialize environment, config, and run Dhwani."""
+    """Initialize environment, SQLite storage, and run Dhwani."""
     load_dotenv()
     _configure_logging()
 
@@ -199,13 +225,7 @@ def main() -> int:
         )
         return 1
 
-    try:
-        config = load_config()
-    except ConfigError as exc:
-        logger.error("Dhwani configuration error: %s", exc)
-        return 1
-
-    bot = ShaantiNivasBot(config=config)
+    bot = ShaantiNivasBot(db=Database())
     try:
         bot.run(token, log_handler=None)
     except discord.LoginFailure:
