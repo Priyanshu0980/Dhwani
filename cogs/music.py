@@ -154,7 +154,10 @@ class MusicCog(commands.Cog, name="Music"):
         self.states: dict[int, GuildMusicState] = {}
         self._spotify_client: spotipy.Spotify | None = None
 
-        if shutil.which("ffmpeg") is None:
+        ffmpeg_path = shutil.which("ffmpeg")
+        logger.info("Dhwani MusicCog initialized — ffmpeg path: %s", ffmpeg_path)
+        print(f"[Dhwani Music] ffmpeg path: {ffmpeg_path}", flush=True)
+        if ffmpeg_path is None:
             logger.error(
                 "FFmpeg executable was not found in PATH. Voice audio playback will fail until FFmpeg is installed."
             )
@@ -290,10 +293,25 @@ class MusicCog(commands.Cog, name="Music"):
             raise MusicError(f"Could not extract audio from YouTube: {exc}") from exc
 
     @staticmethod
-    def _pick_audio_stream_url(info: dict[str, Any]) -> str | None:
+    def _extract_user_agent(
+        info: dict[str, Any], fmt: dict[str, Any] | None = None
+    ) -> str | None:
+        for source in (fmt, info):
+            if not source:
+                continue
+            headers = source.get("http_headers") or {}
+            ua = headers.get("User-Agent") or headers.get("user-agent")
+            if ua:
+                return str(ua)
+        return None
+
+    @classmethod
+    def _pick_audio_stream_url(
+        cls, info: dict[str, Any]
+    ) -> tuple[str | None, str | None]:
         direct = info.get("url")
         if direct and info.get("acodec") != "none":
-            return str(direct)
+            return str(direct), cls._extract_user_agent(info)
 
         formats = info.get("formats") or []
         audio_only = [
@@ -305,7 +323,7 @@ class MusicCog(commands.Cog, name="Music"):
         ]
         if audio_only:
             best = max(audio_only, key=lambda f: float(f.get("abr") or 0))
-            return str(best["url"])
+            return str(best["url"]), cls._extract_user_agent(info, best)
 
         any_audio = [
             fmt
@@ -313,12 +331,15 @@ class MusicCog(commands.Cog, name="Music"):
             if fmt.get("url") and fmt.get("acodec") not in (None, "none")
         ]
         if any_audio:
-            return str(any_audio[-1]["url"])
+            chosen = any_audio[-1]
+            return str(chosen["url"]), cls._extract_user_agent(info, chosen)
 
-        return str(direct) if direct else None
+        return (str(direct), cls._extract_user_agent(info)) if direct else (None, None)
 
-    async def _resolve_stream_url(self, track: Track) -> tuple[str, Track]:
-        """Resolve a fresh direct audio stream URL right before FFmpeg starts."""
+    async def _resolve_stream_url(
+        self, track: Track
+    ) -> tuple[str, str | None, Track]:
+        """Resolve a fresh direct audio stream URL and User-Agent right before FFmpeg starts."""
         target = track.webpage_url or f"ytsearch1:{track.search_query}"
         info = await self._extract_yt_info(target, flat_playlist=False)
         if "entries" in info:
@@ -327,7 +348,7 @@ class MusicCog(commands.Cog, name="Music"):
                 raise MusicError(f"No YouTube match found for **{track.title}**.")
             info = entries[0]
 
-        stream_url = self._pick_audio_stream_url(info)
+        stream_url, user_agent = self._pick_audio_stream_url(info)
         if not stream_url:
             raise MusicError(f"No playable audio stream found for **{track.title}**.")
 
@@ -342,7 +363,7 @@ class MusicCog(commands.Cog, name="Music"):
             duration=track.duration or info.get("duration"),
             thumbnail=track.thumbnail or info.get("thumbnail"),
         )
-        return stream_url, resolved
+        return stream_url, user_agent, resolved
 
     async def _resolve_spotify_tracks(
         self, kind: str, item_id: str, requester: discord.abc.User
@@ -572,7 +593,7 @@ class MusicCog(commands.Cog, name="Music"):
             while state.queue:
                 next_track = state.queue.popleft()
                 try:
-                    stream_url, resolved_track = await self._resolve_stream_url(
+                    stream_url, user_agent, resolved_track = await self._resolve_stream_url(
                         next_track
                     )
                 except MusicError as exc:
@@ -593,10 +614,15 @@ class MusicCog(commands.Cog, name="Music"):
                     )
                     continue
 
+                before_opts = FFMPEG_BEFORE_OPTIONS
+                if user_agent:
+                    safe_ua = user_agent.replace('"', "")
+                    before_opts = f'{before_opts} -user_agent "{safe_ua}"'
+
                 try:
                     audio_source = discord.FFmpegPCMAudio(
                         stream_url,
-                        before_options=FFMPEG_BEFORE_OPTIONS,
+                        before_options=before_opts,
                         options=FFMPEG_OPTIONS,
                         stderr=sys.stderr,
                     )
@@ -726,6 +752,76 @@ class MusicCog(commands.Cog, name="Music"):
     # ------------------------------------------------------------------
     # Hybrid Music & VC Commands (Prefix + Slash)
     # ------------------------------------------------------------------
+
+    @commands.hybrid_command(
+        name="testaudio",
+        description="Diagnostic: join VC and play a 3-second 440Hz test tone via FFmpeg.",
+    )
+    @commands.guild_only()
+    async def testaudio(self, ctx: commands.Context[ShaantiNivasBot]) -> None:
+        """Play a local 3-second 440Hz FFmpeg sine wave to diagnose VC audio."""
+        if ctx.guild is None:
+            return
+        vc = await self._ensure_voice(ctx)
+        if vc is None or vc.channel is None:
+            return
+
+        if vc.is_playing() or vc.is_paused():
+            await ctx.send(
+                embed=error_embed(
+                    "Already Playing",
+                    "Stop current playback with `/stop` before running `?testaudio`.",
+                    footer="Dhwani • Audio Diagnostic",
+                )
+            )
+            return
+
+        try:
+            audio_source = discord.FFmpegPCMAudio(
+                "sine=frequency=440:duration=3",
+                before_options="-f lavfi",
+                options="-vn",
+                stderr=sys.stderr,
+            )
+        except Exception as exc:
+            logger.exception("Dhwani ?testaudio FFmpeg initialization failed.")
+            await ctx.send(
+                embed=error_embed(
+                    "Test Audio Failed",
+                    f"FFmpeg could not initialize test tone: {exc}",
+                    footer="Dhwani • Audio Diagnostic",
+                )
+            )
+            return
+
+        def _after_test(error: Exception | None) -> None:
+            if error is not None:
+                logger.error(
+                    "Dhwani ?testaudio playback error in guild %s: %r",
+                    ctx.guild.id,  # type: ignore[union-attr]
+                    error,
+                    exc_info=error if isinstance(error, BaseException) else False,
+                )
+                print(
+                    f"[Dhwani TestAudio] Error in guild {ctx.guild.id}: {error}",  # type: ignore[union-attr]
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                logger.info(
+                    "Dhwani ?testaudio finished cleanly in guild %s.",
+                    ctx.guild.id,  # type: ignore[union-attr]
+                )
+
+        logger.info("Dhwani starting ?testaudio in guild %s.", ctx.guild.id)
+        vc.play(audio_source, after=_after_test)
+        await ctx.send(
+            embed=info_embed(
+                "Playing Test Audio",
+                f"Playing a 3-second 440Hz sine tone in {vc.channel.mention}.",
+                footer="Dhwani • Audio Diagnostic",
+            )
+        )
 
     @commands.hybrid_command(
         name="join",
