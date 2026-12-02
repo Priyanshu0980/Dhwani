@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 from collections import deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -52,10 +53,10 @@ SPOTIFY_URL_RE = re.compile(
 )
 URL_RE = re.compile(r"^https?://", re.IGNORECASE)
 
-FFMPEG_OPTIONS = {
-    "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
-    "options": "-vn",
-}
+FFMPEG_BEFORE_OPTIONS = (
+    "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin"
+)
+FFMPEG_OPTIONS = "-vn"
 
 YTDL_SEARCH_OPTS: dict[str, Any] = {
     "format": "bestaudio/best",
@@ -66,6 +67,7 @@ YTDL_SEARCH_OPTS: dict[str, Any] = {
     "source_address": "0.0.0.0",
     "extract_flat": False,
     "nocheckcertificate": True,
+    "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
 }
 
 YTDL_PLAYLIST_FLAT_OPTS: dict[str, Any] = {
@@ -74,6 +76,7 @@ YTDL_PLAYLIST_FLAT_OPTS: dict[str, Any] = {
     "extract_flat": "in_playlist",
     "skip_download": True,
     "nocheckcertificate": True,
+    "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
 }
 
 
@@ -591,7 +594,12 @@ class MusicCog(commands.Cog, name="Music"):
                     continue
 
                 try:
-                    audio_source = discord.FFmpegPCMAudio(stream_url, **FFMPEG_OPTIONS)
+                    audio_source = discord.FFmpegPCMAudio(
+                        stream_url,
+                        before_options=FFMPEG_BEFORE_OPTIONS,
+                        options=FFMPEG_OPTIONS,
+                        stderr=sys.stderr,
+                    )
                 except Exception as exc:
                     logger.exception("Dhwani FFmpeg initialization failed in guild %s.", guild_id)
                     await self._send_to_text_channel(
@@ -614,10 +622,15 @@ class MusicCog(commands.Cog, name="Music"):
                 def _after_playback(error: Exception | None) -> None:
                     if error is not None:
                         logger.error(
-                            "Dhwani voice playback error in guild %s: %s",
+                            "Dhwani voice playback error in guild %s: %r",
                             guild_id,
                             error,
-                            exc_info=error,
+                            exc_info=error if isinstance(error, BaseException) else False,
+                        )
+                        print(
+                            f"[Dhwani Music] Playback error in guild {guild_id}: {error}",
+                            file=sys.stderr,
+                            flush=True,
                         )
                     fut = asyncio.run_coroutine_threadsafe(
                         self._on_track_finished(guild_id), self.bot.loop
