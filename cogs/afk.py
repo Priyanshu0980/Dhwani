@@ -46,7 +46,9 @@ class AfkCog(commands.Cog, name="AFK"):
         description="Set your AFK status with an optional reason.",
     )
     @commands.guild_only()
-    @app_commands.describe(reason="Why you're stepping away (defaults to AFK).")
+    @commands.cooldown(1, 45, commands.BucketType.user)
+    @app_commands.checks.cooldown(1, 45.0, key=lambda i: i.user.id)
+    @app_commands.describe(reason="Why you're stepping away (max 120 chars, defaults to AFK).")
     async def afk(
         self, ctx: commands.Context[DhwaniBot], *, reason: str = "AFK"
     ) -> None:
@@ -54,7 +56,7 @@ class AfkCog(commands.Cog, name="AFK"):
             await send_error(ctx, "Server Only", "AFK can only be used inside a server.")
             return
 
-        clean_reason = reason.strip()[:200] or "AFK"
+        clean_reason = reason.strip()[:120] or "AFK"
         ts = await self.bot.db.set_afk(ctx.guild.id, ctx.author.id, clean_reason)
         await send_info(
             ctx,
@@ -92,15 +94,15 @@ class AfkCog(commands.Cog, name="AFK"):
                 ]
                 fields: list[tuple[str, str]] | None = None
                 if pings:
-                    shown = pings[-10:]
+                    shown = pings[-15:]
                     ping_lines = [
                         f"• <@{p.pinger_id}> in <#{p.channel_id}> (<t:{p.pinged_at}:R>): "
                         f"`{p.snippet}` — [Jump to message]({p.jump_url})"
                         for p in shown
                     ]
-                    if len(pings) > 10:
+                    if len(pings) > 15:
                         ping_lines.insert(
-                            0, f"*Showing latest 10 of {len(pings)} missed pings:*"
+                            0, f"*Showing latest 15 of {len(pings)} missed pings:*"
                         )
                     fields = [(f"Missed Pings ({len(pings)})", "\n".join(ping_lines))]
                 else:

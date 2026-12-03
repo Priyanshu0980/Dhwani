@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import random
 import re
 import shutil
 import sys
@@ -76,6 +77,7 @@ YTDL_PLAYLIST_FLAT_OPTS: dict[str, Any] = {
     "no_warnings": True,
     "extract_flat": "in_playlist",
     "skip_download": True,
+    "playlistend": MAX_QUEUE_SIZE,
     "nocheckcertificate": True,
     "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
 }
@@ -110,6 +112,16 @@ class GuildMusicState:
     inactivity_task: asyncio.Task[None] | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     stopping: bool = False
+    skipping: bool = False
+    loop_mode: Literal["off", "track", "queue"] = "off"
+
+
+def _format_loop_label(loop_mode: Literal["off", "track", "queue"]) -> str:
+    if loop_mode == "track":
+        return "Track"
+    if loop_mode == "queue":
+        return "Queue"
+    return "Off"
 
 
 def _format_duration(seconds: int | None) -> str:
@@ -123,7 +135,9 @@ def _format_duration(seconds: int | None) -> str:
 
 
 async def _send_now_playing_card(
-    channel: discord.abc.Messageable, track: Track
+    channel: discord.abc.Messageable,
+    track: Track,
+    loop_mode: Literal["off", "track", "queue"] = "off",
 ) -> None:
     title_line = (
         f"[{track.title}]({track.webpage_url})"
@@ -138,6 +152,8 @@ async def _send_now_playing_card(
         fields.append(("Artist", track.artist))
     fields.append(("Duration", _format_duration(track.duration)))
     fields.append(("Source", source_label))
+    if loop_mode != "off":
+        fields.append(("Loop", _format_loop_label(loop_mode)))
 
     await send_card(
         channel,
@@ -718,7 +734,9 @@ class MusicCog(commands.Cog, name="Music"):
                     channel = guild.get_channel(state.text_channel_id)
                     if isinstance(channel, discord.abc.Messageable):
                         try:
-                            await _send_now_playing_card(channel, resolved_track)
+                            await _send_now_playing_card(
+                                channel, resolved_track, state.loop_mode
+                            )
                         except discord.HTTPException:
                             pass
                 return
@@ -729,8 +747,21 @@ class MusicCog(commands.Cog, name="Music"):
 
     async def _on_track_finished(self, guild_id: int) -> None:
         state = self._get_state(guild_id)
-        if state.stopping:
-            return
+        async with state.lock:
+            if state.stopping:
+                state.skipping = False
+                return
+            finished_track = state.current
+            was_skipped = state.skipping
+            state.skipping = False
+            state.current = None
+
+            if finished_track is not None:
+                if state.loop_mode == "track" and not was_skipped:
+                    state.queue.appendleft(finished_track)
+                elif state.loop_mode == "queue":
+                    state.queue.append(finished_track)
+
         await self._play_next(guild_id)
 
     @staticmethod
@@ -1006,9 +1037,80 @@ class MusicCog(commands.Cog, name="Music"):
 
         state = self._get_state(guild.id)
         skipped_title = state.current.title if state.current else "Current track"
+        state.skipping = True
         vc.stop()
         await send_neutral(
             ctx, "Skipped", f"Skipped **{skipped_title}**.", footer="Dhwani • Music Player"
+        )
+
+    @commands.hybrid_command(
+        name="loop",
+        description="Toggle track or queue looping (?loop, ?loop track, ?loop queue).",
+    )
+    @commands.guild_only()
+    @app_commands.describe(mode="Choose 'track' or 'queue' (defaults to 'track').")
+    async def loop_cmd(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        mode: Literal["track", "queue"] | None = None,
+    ) -> None:
+        """Toggle track or queue loop mode for this server."""
+        if ctx.guild is None:
+            return
+        state = self._get_state(ctx.guild.id)
+        target_mode: Literal["track", "queue"] = mode or "track"
+
+        if state.loop_mode == target_mode:
+            state.loop_mode = "off"
+            await send_neutral(
+                ctx,
+                "Loop Disabled",
+                f"{_format_loop_label(target_mode)} loop is now **OFF**.",
+                footer="Dhwani • Music Player",
+            )
+        else:
+            state.loop_mode = target_mode
+            desc = (
+                "Current track will repeat until turned off or skipped."
+                if target_mode == "track"
+                else "Finished tracks will be re-added to the end of the queue."
+            )
+            await send_neutral(
+                ctx,
+                f"Loop Enabled ({_format_loop_label(target_mode)})",
+                desc,
+                footer="Dhwani • Music Player",
+            )
+
+    @commands.hybrid_command(
+        name="shuffle",
+        description="Shuffle all upcoming tracks in the queue.",
+    )
+    @commands.guild_only()
+    async def shuffle_cmd(self, ctx: commands.Context[DhwaniBot]) -> None:
+        """Shuffle the upcoming queue without interrupting the active track."""
+        if ctx.guild is None:
+            return
+        state = self._get_state(ctx.guild.id)
+        async with state.lock:
+            if len(state.queue) < 2:
+                await send_error(
+                    ctx,
+                    "Not Enough Tracks",
+                    "Need at least **2** queued tracks to shuffle.",
+                    footer="Dhwani • Music Player",
+                )
+                return
+            items = list(state.queue)
+            random.shuffle(items)
+            state.queue = deque(items)
+            count = len(state.queue)
+
+        await send_success(
+            ctx,
+            "Queue Shuffled",
+            f"Shuffled **{count}** upcoming track(s) in **{ctx.guild.name}**.",
+            footer="Dhwani • Music Player",
         )
 
     @commands.hybrid_command(name="queue", description="Show the current music queue.")
@@ -1021,7 +1123,10 @@ class MusicCog(commands.Cog, name="Music"):
 
         if state.current is None and not state.queue:
             await send_info(
-                ctx, "Queue Empty", "The queue is currently empty.", footer="Dhwani • Music Player"
+                ctx,
+                "Queue Empty",
+                f"The queue is currently empty.\n**Loop:** {_format_loop_label(state.loop_mode)}",
+                footer="Dhwani • Music Player",
             )
             return
 
@@ -1046,6 +1151,8 @@ class MusicCog(commands.Cog, name="Music"):
             fields.append((f"Up Next ({len(state.queue)})", "\n".join(preview_lines)))
         else:
             fields.append(("Up Next", "No tracks queued."))
+
+        fields.append(("Loop Mode", _format_loop_label(state.loop_mode)))
 
         await send_info(
             ctx,
@@ -1075,6 +1182,8 @@ class MusicCog(commands.Cog, name="Music"):
         state = self._get_state(guild.id)
         async with state.lock:
             state.stopping = True
+            state.skipping = False
+            state.loop_mode = "off"
             self._cancel_inactivity_timer(state)
             state.queue.clear()
             state.current = None

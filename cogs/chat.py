@@ -1,4 +1,4 @@
-"""Conversational LLM chatbot cog for Dhwani with per-user SQLite memory & proactive pings."""
+"""Conversational LLM chatbot cog with selective replies, rich context cache, and SQLite user memory."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import random
 import re
 import time
 from collections import defaultdict, deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -43,6 +44,41 @@ REACTION_EMOJIS: tuple[str, ...] = ("😂", "🔥", "✨", "👀", "💀", "🙌
 PROACTIVE_QUIET_SECONDS = 2 * 3600  # 2 hours quiet before proactive ping
 BOT_AFK_QUIET_SECONDS = 3 * 3600    # 3 hours quiet before simulated AFK break
 PROACTIVE_COOLDOWN_SECONDS = 4 * 3600  # 4-hour cooldown per guild
+SELECTIVE_CHIME_COOLDOWN_SECONDS = 30.0
+
+DHWANI_NAME_RE = re.compile(r"\bdhwani\b", re.IGNORECASE)
+QUESTION_STARTERS = (
+    "what",
+    "why",
+    "how",
+    "who",
+    "when",
+    "where",
+    "anyone",
+    "does",
+    "is",
+    "are",
+    "can",
+    "should",
+    "would",
+    "kya",
+    "kaise",
+    "koi",
+    "kaun",
+    "kab",
+)
+
+
+@dataclass(slots=True)
+class CachedMessage:
+    """In-memory context entry capturing non-bot and bot messages in a channel."""
+
+    role: Literal["user", "assistant"]
+    author_id: int
+    author_name: str
+    formatted_content: str
+    timestamp: float
+    reply_target_id: int | None = None
 
 
 def _positive_env_int(name: str, default: int) -> int:
@@ -77,7 +113,7 @@ def _split_for_discord(text: str, limit: int = 1950) -> list[str]:
 
 
 class ChatCog(commands.Cog, name="Chat"):
-    """Dhwani's realistic AI chatbot with rolling memory, user facts, and proactive pings."""
+    """Dhwani's selective, context-aware AI chatbot with per-user SQLite memories."""
 
     def __init__(self, bot: DhwaniBot) -> None:
         self.bot = bot
@@ -99,15 +135,16 @@ class ChatCog(commands.Cog, name="Chat"):
         self._persona_cache: tuple[float, str] | None = None
         self._load_persona()
 
-        self._memory_limit = _positive_env_int("AI_MEMORY_LIMIT", 12)
+        self._memory_limit = max(15, min(25, _positive_env_int("AI_MEMORY_LIMIT", 18)))
         self._max_response_tokens = _positive_env_int("AI_MAX_TOKENS", 250)
-        self._memories: dict[tuple[int, int], deque[ChatMessage]] = defaultdict(
+        self._memories: dict[tuple[int, int], deque[CachedMessage]] = defaultdict(
             lambda: deque(maxlen=self._memory_limit)
         )
         self._channel_locks: dict[tuple[int, int], asyncio.Lock] = defaultdict(
             asyncio.Lock
         )
         self._last_channel_activity: dict[tuple[int, int], float] = {}
+        self._last_unprompted_reply: dict[tuple[int, int], float] = {}
         self._bot_is_afk: bool = False
         self._bg_tasks: set[asyncio.Task[None]] = set()
 
@@ -171,36 +208,31 @@ class ChatCog(commands.Cog, name="Chat"):
         ctx = await self.bot.get_context(message)
         return bool(ctx.valid)
 
-    async def _should_respond(self, message: discord.Message) -> bool:
-        if message.author.bot or message.guild is None:
-            return False
-        if self.bot.user is None:
-            return False
-        if message.type not in (
-            discord.MessageType.default,
-            discord.MessageType.reply,
-        ):
-            return False
-        if await self._is_command_message(message):
-            return False
-
-        if await self.bot.db.is_chat_channel(message.guild.id, message.channel.id):
-            return True
-
-        if self.bot.user in message.mentions:
-            return True
-
+    async def _resolve_reply_context(
+        self, message: discord.Message
+    ) -> tuple[bool, int | None, str | None]:
+        """Return (is_reply_to_bot, replied_author_id, replied_author_name)."""
         ref = message.reference
-        if ref and ref.message_id:
-            if isinstance(ref.resolved, discord.Message):
-                return ref.resolved.author.id == self.bot.user.id
-            try:
-                replied = await message.channel.fetch_message(ref.message_id)
-                return replied.author.id == self.bot.user.id
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                return False
+        if not ref or not ref.message_id:
+            return False, None, None
 
-        return False
+        replied_msg: discord.Message | None = None
+        if isinstance(ref.resolved, discord.Message):
+            replied_msg = ref.resolved
+        else:
+            try:
+                replied_msg = await message.channel.fetch_message(ref.message_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                return False, None, None
+
+        author = replied_msg.author
+        is_bot = self.bot.user is not None and author.id == self.bot.user.id
+        display = (
+            author.display_name
+            if isinstance(author, discord.Member)
+            else author.name
+        )
+        return is_bot, author.id, display
 
     def _clean_user_content(self, message: discord.Message) -> str:
         content = message.content
@@ -211,7 +243,78 @@ class ChatCog(commands.Cog, name="Chat"):
             content = f"[Shared attachment(s): {names}]"
         return content or "Hey!"
 
-    async def _build_system_prompt(self, message: discord.Message) -> str:
+    def _should_selectively_chime_in(
+        self,
+        memory_key: tuple[int, int],
+        cleaned_text: str,
+        reply_target_id: int | None,
+    ) -> bool:
+        """Gate unprompted replies in activated channels so Dhwani doesn't spam."""
+        now = time.time()
+        last_chime = self._last_unprompted_reply.get(memory_key, 0.0)
+        if now - last_chime < SELECTIVE_CHIME_COOLDOWN_SECONDS:
+            return False
+
+        # Never reply to single-word filler, pure emoji, or bare links.
+        words = re.findall(r"[A-Za-z0-9']+", cleaned_text)
+        if len(words) < 2 and "?" not in cleaned_text:
+            return False
+        if cleaned_text.startswith(("http://", "https://")) and len(words) <= 3:
+            return False
+
+        # Avoid interrupting a rapid 2-person back-and-forth unless Dhwani was addressed.
+        if reply_target_id is not None and (
+            self.bot.user is None or reply_target_id != self.bot.user.id
+        ):
+            return False
+
+        history = self._memories.get(memory_key)
+        if history and len(history) >= 3:
+            recent = list(history)[-3:]
+            recent_authors = {
+                item.author_id for item in recent if item.role == "user"
+            }
+            if (
+                len(recent_authors) == 2
+                and all(item.role == "user" for item in recent)
+                and (now - recent[0].timestamp) <= 45.0
+            ):
+                return False
+
+        lower = cleaned_text.lower()
+        is_question = "?" in cleaned_text or any(
+            lower.startswith(f"{q} ") for q in QUESTION_STARTERS
+        )
+        if is_question:
+            return random.random() < 0.55
+
+        if len(words) >= 4:
+            return random.random() < 0.22
+
+        return False
+
+    @staticmethod
+    def _build_active_users_block(
+        history: deque[CachedMessage], current_author: discord.abc.User
+    ) -> list[tuple[int, str]]:
+        """Return unique (user_id, display_name) pairs for active participants."""
+        seen: dict[int, str] = {}
+        for entry in history:
+            if entry.role == "user" and entry.author_id not in seen:
+                seen[entry.author_id] = entry.author_name
+        curr_name = (
+            current_author.display_name
+            if isinstance(current_author, discord.Member)
+            else current_author.name
+        )
+        seen[current_author.id] = curr_name
+        return list(seen.items())[-10:]
+
+    async def _build_system_prompt(
+        self,
+        message: discord.Message,
+        history: deque[CachedMessage],
+    ) -> str:
         guild = message.guild
         server_name = guild.name if guild else "this Discord server"
         channel_name = getattr(message.channel, "name", "chat")
@@ -228,13 +331,27 @@ class ChatCog(commands.Cog, name="Chat"):
             display_name = message.author.display_name
             roles_text = "Member"
 
-        facts: list[str] = []
-        if guild is not None:
-            facts = await self.bot.db.get_user_facts(guild.id, message.author.id)
+        participants = self._build_active_users_block(history, message.author)
+        active_users_str = ", ".join(
+            f"{name}={uid}" for uid, name in participants
+        )
 
-        facts_block = (
-            "\n- Things you remember about this user: " + "; ".join(facts)
-            if facts
+        memory_lines: list[str] = []
+        if guild is not None:
+            # Inject up to 8 saved facts for the current speaker + recent active participants.
+            target_uids = [message.author.id] + [
+                uid for uid, _ in participants if uid != message.author.id
+            ][:2]
+            name_map = dict(participants)
+            for uid in target_uids:
+                facts = await self.bot.db.get_user_facts(guild.id, uid)
+                if facts:
+                    uname = name_map.get(uid, str(uid))
+                    memory_lines.append(f"  - {uname} (<@{uid}>): " + "; ".join(facts[:8]))
+
+        memory_block = (
+            "\n- Remembered user facts:\n" + "\n".join(memory_lines)
+            if memory_lines
             else ""
         )
 
@@ -244,8 +361,10 @@ class ChatCog(commands.Cog, name="Chat"):
             "Live Discord context:\n"
             f'- Current Discord server: "{server_name}"\n'
             f"- Current channel: #{channel_name}\n"
-            f"- Speaker: {display_name} (roles: {roles_text}){facts_block}\n"
-            "- History messages are formatted as [DisplayName]: message so you know who is talking.\n"
+            f"- Current speaker: {display_name} (<@{message.author.id}>, roles: {roles_text})\n"
+            f"- [Active Users in Chat: {active_users_str}]"
+            f"{memory_block}\n"
+            "- History messages show `[Author: Name | ID: 123]: text` for context only—NEVER echo that bracketed prefix in your reply.\n"
             "- Never invent private channels, hidden info, or permissions you cannot see."
         )
 
@@ -394,7 +513,6 @@ class ChatCog(commands.Cog, name="Chat"):
         if not all_channels:
             return
 
-        # 1. Check if all activated channels have been quiet for 3+ hours -> simulated AFK.
         if self._last_channel_activity:
             most_recent = max(self._last_channel_activity.values())
             if now - most_recent >= BOT_AFK_QUIET_SECONDS and not self._bot_is_afk:
@@ -411,7 +529,6 @@ class ChatCog(commands.Cog, name="Chat"):
                     except discord.HTTPException:
                         pass
 
-        # 2. Check per-guild proactive pings (2+ hours quiet + strict 4-hour cooldown).
         by_guild: dict[int, list[int]] = defaultdict(list)
         for gid, cid in all_channels:
             by_guild[gid].append(cid)
@@ -511,7 +628,7 @@ class ChatCog(commands.Cog, name="Chat"):
 
     @commands.hybrid_command(
         name="activate",
-        description="Activate Dhwani to chat naturally in a channel without @mentions.",
+        description="Activate Dhwani to chime in selectively in a channel without @mentions.",
     )
     @commands.guild_only()
     @app_commands.describe(
@@ -548,7 +665,7 @@ class ChatCog(commands.Cog, name="Chat"):
             await send_success(
                 ctx,
                 "Chat Channel Activated",
-                f"Dhwani will now reply naturally in {target.mention} without needing an `@mention`.",
+                f"Dhwani will now follow conversation in {target.mention} and chime in naturally.",
             )
         else:
             await send_neutral(
@@ -596,7 +713,7 @@ class ChatCog(commands.Cog, name="Chat"):
             await send_neutral(
                 ctx,
                 "Chat Channel Disabled",
-                f"Dhwani will stop auto-replying in {target.mention}. Tagging or replying to her still works!",
+                f"Dhwani will stop auto-chiming in {target.mention}. Tagging or replying to her still works!",
             )
         else:
             await send_error(
@@ -645,59 +762,108 @@ class ChatCog(commands.Cog, name="Chat"):
             )
 
     # ------------------------------------------------------------------
-    # Conversational Listener
+    # Conversational Listener (Context Caching + Selective Triggering)
     # ------------------------------------------------------------------
 
     @commands.Cog.listener("on_message")
     async def handle_ai_chat(self, message: discord.Message) -> None:
-        """Listen for mentions, replies, or activated channels and reply as Dhwani."""
-        if not message.author.bot and message.guild is not None:
-            if await self.bot.db.is_chat_channel(message.guild.id, message.channel.id):
-                self._last_channel_activity[(message.guild.id, message.channel.id)] = time.time()
-                await self._exit_bot_afk_if_needed()
-
-        if not await self._should_respond(message) or message.guild is None:
+        """Cache channel context and reply when addressed or selectively in activated channels."""
+        if message.author.bot or message.guild is None or self.bot.user is None:
+            return
+        if message.type not in (
+            discord.MessageType.default,
+            discord.MessageType.reply,
+        ):
+            return
+        if await self._is_command_message(message):
             return
 
-        await self._exit_bot_afk_if_needed()
+        guild_id = message.guild.id
+        channel_id = message.channel.id
+        memory_key = (guild_id, channel_id)
+        is_activated = await self.bot.db.is_chat_channel(guild_id, channel_id)
 
-        if self._llm is None:
-            await send_error(
-                message,
-                "AI Chat Not Configured",
-                f"Dhwani's AI provider isn't configured yet ({self._llm_init_error or 'missing API key'}).",
-                reply=True,
-            )
-            return
+        if is_activated:
+            self._last_channel_activity[memory_key] = time.time()
+            await self._exit_bot_afk_if_needed()
 
+        is_mentioned = self.bot.user in message.mentions
+        is_reply_to_bot, reply_target_id, reply_target_name = (
+            await self._resolve_reply_context(message)
+        )
         cleaned = self._clean_user_content(message)
+        mentions_name = bool(DHWANI_NAME_RE.search(cleaned))
+        directly_addressed = is_mentioned or is_reply_to_bot or mentions_name
+
+        # Always cache messages in activated channels OR directly addressed messages.
+        if not is_activated and not directly_addressed:
+            return
+
         speaker_name = (
             message.author.display_name
             if isinstance(message.author, discord.Member)
             else message.author.name
         )
-        formatted_user_msg = f"[{speaker_name}]: {cleaned}"
+        reply_tag = f" (replying to {reply_target_name})" if reply_target_name else ""
+        formatted_entry = (
+            f"[Author: {speaker_name} | ID: {message.author.id}]{reply_tag}: {cleaned}"
+        )
 
-        memory_key = (message.guild.id, message.channel.id)
         lock = self._channel_locks[memory_key]
+        should_reply = False
 
         async with lock:
             history = self._memories[memory_key]
-            history.append(ChatMessage(role="user", content=formatted_user_msg))
-            system_prompt = await self._build_system_prompt(message)
+            if directly_addressed:
+                should_reply = True
+            elif is_activated:
+                should_reply = self._should_selectively_chime_in(
+                    memory_key, cleaned, reply_target_id
+                )
+
+            history.append(
+                CachedMessage(
+                    role="user",
+                    author_id=message.author.id,
+                    author_name=speaker_name,
+                    formatted_content=formatted_entry,
+                    timestamp=time.time(),
+                    reply_target_id=reply_target_id,
+                )
+            )
+
+            if not should_reply:
+                return
+
+            await self._exit_bot_afk_if_needed()
+
+            if self._llm is None:
+                await send_error(
+                    message,
+                    "AI Chat Not Configured",
+                    f"Dhwani's AI provider isn't configured yet ({self._llm_init_error or 'missing API key'}).",
+                    reply=True,
+                )
+                return
+
+            llm_messages = [
+                ChatMessage(role=entry.role, content=entry.formatted_content)
+                for entry in history
+            ]
+            system_prompt = await self._build_system_prompt(message, history)
 
             try:
                 async with message.channel.typing():
                     reply_text = await self._llm.generate(
                         system_prompt=system_prompt,
-                        messages=list(history),
+                        messages=llm_messages,
                         max_tokens=self._max_response_tokens,
                     )
             except LLMTimeoutError:
                 logger.exception(
                     "Dhwani LLM request timed out in guild %s channel %s.",
-                    message.guild.id,
-                    message.channel.id,
+                    guild_id,
+                    channel_id,
                 )
                 await message.reply(
                     "wait my brain lagged for a sec—say that again?",
@@ -707,8 +873,8 @@ class ChatCog(commands.Cog, name="Chat"):
             except LLMError:
                 logger.exception(
                     "Dhwani LLM generation failed in guild %s channel %s.",
-                    message.guild.id,
-                    message.channel.id,
+                    guild_id,
+                    channel_id,
                 )
                 await message.reply(
                     "oof something glitched on my end—check the logs or try again in a sec",
@@ -718,8 +884,8 @@ class ChatCog(commands.Cog, name="Chat"):
             except Exception:
                 logger.exception(
                     "Unexpected error during Dhwani AI chat in guild %s channel %s.",
-                    message.guild.id,
-                    message.channel.id,
+                    guild_id,
+                    channel_id,
                 )
                 await message.reply(
                     "oof something glitched on my end—check the logs or try again in a sec",
@@ -727,15 +893,22 @@ class ChatCog(commands.Cog, name="Chat"):
                 )
                 return
 
-            history.append(ChatMessage(role="assistant", content=reply_text))
+            history.append(
+                CachedMessage(
+                    role="assistant",
+                    author_id=self.bot.user.id,
+                    author_name=self.bot.bot_name,
+                    formatted_content=reply_text,
+                    timestamp=time.time(),
+                )
+            )
+            if not directly_addressed:
+                self._last_unprompted_reply[memory_key] = time.time()
 
-        # Extract & save durable user facts asynchronously without slowing down the reply.
-        existing_facts = await self.bot.db.get_user_facts(
-            message.guild.id, message.author.id
-        )
+        existing_facts = await self.bot.db.get_user_facts(guild_id, message.author.id)
         fact_task = asyncio.create_task(
             self._extract_and_save_fact(
-                message.guild.id,
+                guild_id,
                 message.author.id,
                 speaker_name,
                 cleaned,
@@ -759,8 +932,8 @@ class ChatCog(commands.Cog, name="Chat"):
             except discord.HTTPException:
                 logger.exception(
                     "Dhwani failed to send AI reply in guild %s channel %s.",
-                    message.guild.id,
-                    message.channel.id,
+                    guild_id,
+                    channel_id,
                 )
                 return
 

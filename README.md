@@ -4,24 +4,26 @@
 
 ## Features
 
-1. **Components V2 Cards (`utils/embeds.py`)**
-   - Uses `discord.ui.LayoutView`, `Container`, `TextDisplay`, and `Separator` with standardized accent colors (**Green** `0x2ECC71`, **Red** `0xE74C3C`, **Blue** `0x3498DB`, **Yellow** `0xF1C40F`), with automatic Embed fallback when interactive Views are attached.
+1. **Components V2 Cards & Per-Server Branding (`utils/embeds.py`, `cogs/branding.py`)**
+   - Uses `discord.ui.LayoutView`, `Container`, `TextDisplay`, `Separator`, `Section`, and `MediaGallery` with standardized accent colors (**Green** `0x2ECC71`, **Red** `0xE74C3C`, **Blue** `0x3498DB`, **Yellow** `0xF1C40F`).
+   - Admins can customize Dhwani per server with `?brand avatar`, `?brand banner`, `?brand bio`, `?brand color <hex>`, `?brand footer <text>`, and `?brand reset`.
 2. **Unified Prefix Management (`cogs/setup.py`)**
-   - `?` is permanent and non-removable; Server Administrators / Server Owner can add up to **2 extra custom prefixes** (3 total) via `?prefix add`, `?prefix set`, `?prefix remove`, and `?prefix list`.
+   - `?` is permanent and non-removable; Server Administrators / Server Owner can manage up to **2 extra custom prefixes** (3 total) via `?prefix add`, `?prefix set`, `?prefix remove`, and `?prefix list`.
 3. **Tiered Role Management & Interactive Dropdown (`cogs/roles.py`)**
    - Unified `?role` group:
      - **Owner / Bot Owner:** `role bot-admin @user`, `role management @role`
      - **Management / Owner:** `role staff @role`, `role set <name> @role [@staff_role]`, `role delete <name>` (blocks roles >= Dhwani's highest role or with dangerous permissions)
      - **Staff / Management:** `role add <name> @user`, `role remove <name> @user`, `role list [@staff_role]`, and `?role @user` interactive multi-select dropdown + **Submit** button.
 4. **Music Player (`cogs/music.py`)**
-   - `?join`, `?247` (persisted per guild), `?play <query/url>`, `?play sp <query>` (Spotify search), `?play yt <query>` (YouTube search), `?pause`, `?resume`, `?skip`, `?queue`, `?stop`.
+   - `?join`, `?247`, `?play <query/url>`, `?play sp <query>`, `?play yt <query>`, `?loop [track|queue]`, `?shuffle`, `?pause`, `?resume`, `?skip`, `?queue`, `?stop`.
+   - Lazy-loads YouTube playlists (`list=`) and Spotify playlists/albums (`/playlist/`, `/album/`) up to 100 tracks.
 5. **AFK System (`cogs/afk.py`)**
-   - `?afk [reason]` saves AFK status in SQLite, replies when AFK users are pinged, logs missed pings, and posts a welcome-back summary with `[Jump to message]` links when they return.
-6. **Realistic AI Chatbot & Proactive Pings (`cogs/chat.py`, `persona.txt`)**
-   - Swappable **Groq** / **Google Gemini** provider, 12-message channel context, up to 5 learned facts per user in SQLite (`user_memories`), simulated AFK after 3+ hours quiet, and optional `?proactive on/off` online member pings (2h quiet + 4h cooldown).
-7. **Nickname Management (`cogs/utility.py`) & Minimal Ping (`main.py`)**
-   - `?nick [@user] [new_nickname|reset]` with self-change exception and owner/hierarchy safety checks.
-   - `?ping` / `/ping` replies with plain text `Pong! <latency>ms`.
+   - `?afk [reason]` (45s per-user cooldown, 120-char cap, up to 25 saved pings) replies when AFK users are pinged and delivers a welcome-back summary (latest 15 pings) with `[Jump to message]` links.
+6. **Selective AI Chatbot, User Memory & Proactive Pings (`cogs/chat.py`, `persona.txt`)**
+   - Swappable **Groq** / **Google Gemini** provider, 18-message rolling context cache per `(guild_id, channel_id)`, and up to 8 learned facts per user in SQLite (`user_memories`).
+   - Always replies on `@mention`, direct replies, or `"dhwani"`; chimes in selectively in `?activate` channels without spamming. Supports `?proactive on/off` and simulated AFK after 3+ hours quiet.
+7. **Utility & Minimal Ping (`cogs/utility.py`, `main.py`)**
+   - `?nick [@user] [new_nickname|reset]`, `?avatar` (`av`), `?banner`, `?serveravatar` (`sav`), `?serverbanner` (`sbanner`), and plain-text `?ping` (`Pong! <latency>ms`).
 
 ---
 

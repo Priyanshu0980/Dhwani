@@ -61,12 +61,12 @@ class SetupCog(commands.Cog, name="Setup"):
     @commands.hybrid_group(
         name="prefix",
         description="Manage custom command prefixes for this server.",
-        fallback="list",
     )
     @commands.guild_only()
     async def prefix_group(self, ctx: commands.Context[DhwaniBot]) -> None:
-        """List active prefixes when invoked directly or via /prefix list."""
-        await self.prefix_list(ctx)
+        """List active prefixes when invoked without a subcommand."""
+        if ctx.invoked_subcommand is None:
+            await self.prefix_list(ctx)
 
     @prefix_group.command(
         name="add",

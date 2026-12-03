@@ -15,7 +15,18 @@ logger = logging.getLogger("dhwani.database")
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "data" / "dhwani.db"
 DEFAULT_PREFIX = "?"
 MAX_CUSTOM_PREFIXES = 2  # Plus permanent '?' = 3 total max.
-MAX_USER_MEMORY_FACTS = 5
+MAX_USER_MEMORY_FACTS = 8
+MAX_AFK_PINGS_PER_SESSION = 25
+
+
+@dataclass(frozen=True, slots=True)
+class GuildBranding:
+    """Per-guild custom branding settings."""
+
+    guild_id: int
+    accent_color: int | None = None
+    footer_text: str | None = None
+    bio: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +81,7 @@ class Database:
         self.db_path = Path(raw).resolve()
         self._conn: aiosqlite.Connection | None = None
         self._prefix_cache: dict[int, list[str]] = {}
+        self._branding_cache: dict[int, GuildBranding] = {}
 
     @property
     def conn(self) -> aiosqlite.Connection:
@@ -85,6 +97,7 @@ class Database:
         await self._conn.execute("PRAGMA foreign_keys=ON;")
         await self._create_tables()
         await self._run_migrations()
+        await self.preload_branding_cache()
         logger.info("Dhwani database ready at %s.", self.db_path)
 
     async def close(self) -> None:
@@ -93,6 +106,7 @@ class Database:
             await self._conn.close()
             self._conn = None
             self._prefix_cache.clear()
+            self._branding_cache.clear()
             logger.info("Dhwani database connection closed.")
 
     async def _create_tables(self) -> None:
@@ -173,6 +187,13 @@ class Database:
                 guild_id          INTEGER PRIMARY KEY,
                 proactive_enabled INTEGER NOT NULL DEFAULT 0,
                 last_proactive_at INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS guild_branding (
+                guild_id     INTEGER PRIMARY KEY,
+                accent_color INTEGER DEFAULT NULL,
+                footer_text  TEXT DEFAULT NULL,
+                bio          TEXT DEFAULT NULL
             );
             """
         )
@@ -637,6 +658,14 @@ class Database:
         jump_url: str,
         pinged_at: int | None = None,
     ) -> None:
+        async with self.conn.execute(
+            "SELECT COUNT(*) FROM afk_pings WHERE guild_id = ? AND target_user_id = ?",
+            (guild_id, target_user_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row and int(row[0]) >= MAX_AFK_PINGS_PER_SESSION:
+            return
+
         ts = pinged_at if pinged_at is not None else int(time.time())
         await self.conn.execute(
             """
@@ -795,6 +824,94 @@ class Database:
             (guild_id, ts),
         )
         await self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # Per-Guild Custom Branding
+    # ------------------------------------------------------------------
+
+    def get_branding_cached(self, guild_id: int) -> GuildBranding | None:
+        return self._branding_cache.get(guild_id)
+
+    async def get_branding(self, guild_id: int) -> GuildBranding:
+        cached = self._branding_cache.get(guild_id)
+        if cached is not None:
+            return cached
+        async with self.conn.execute(
+            "SELECT accent_color, footer_text, bio FROM guild_branding WHERE guild_id = ? LIMIT 1",
+            (guild_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        branding = (
+            GuildBranding(
+                guild_id=guild_id,
+                accent_color=int(row[0]) if row[0] is not None else None,
+                footer_text=str(row[1]) if row[1] is not None else None,
+                bio=str(row[2]) if row[2] is not None else None,
+            )
+            if row
+            else GuildBranding(guild_id=guild_id)
+        )
+        self._branding_cache[guild_id] = branding
+        return branding
+
+    async def preload_branding_cache(self) -> None:
+        async with self.conn.execute(
+            "SELECT guild_id, accent_color, footer_text, bio FROM guild_branding"
+        ) as cursor:
+            rows = await cursor.fetchall()
+        for gid, color, footer, bio in rows:
+            guild_id = int(gid)
+            self._branding_cache[guild_id] = GuildBranding(
+                guild_id=guild_id,
+                accent_color=int(color) if color is not None else None,
+                footer_text=str(footer) if footer is not None else None,
+                bio=str(bio) if bio is not None else None,
+            )
+
+    async def set_branding_field(
+        self,
+        guild_id: int,
+        *,
+        accent_color: int | None | object = ...,
+        footer_text: str | None | object = ...,
+        bio: str | None | object = ...,
+    ) -> GuildBranding:
+        current = await self.get_branding(guild_id)
+        new_color = (
+            current.accent_color if accent_color is ... else accent_color  # type: ignore[assignment]
+        )
+        new_footer = (
+            current.footer_text if footer_text is ... else footer_text  # type: ignore[assignment]
+        )
+        new_bio = current.bio if bio is ... else bio  # type: ignore[assignment]
+
+        await self.conn.execute(
+            """
+            INSERT INTO guild_branding (guild_id, accent_color, footer_text, bio)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                accent_color = excluded.accent_color,
+                footer_text = excluded.footer_text,
+                bio = excluded.bio
+            """,
+            (guild_id, new_color, new_footer, new_bio),
+        )
+        await self.conn.commit()
+        updated = GuildBranding(
+            guild_id=guild_id,
+            accent_color=new_color,  # type: ignore[arg-type]
+            footer_text=new_footer,  # type: ignore[arg-type]
+            bio=new_bio,  # type: ignore[arg-type]
+        )
+        self._branding_cache[guild_id] = updated
+        return updated
+
+    async def reset_branding(self, guild_id: int) -> None:
+        await self.conn.execute(
+            "DELETE FROM guild_branding WHERE guild_id = ?", (guild_id,)
+        )
+        await self.conn.commit()
+        self._branding_cache.pop(guild_id, None)
 
     # ------------------------------------------------------------------
     # Aggregate Snapshot

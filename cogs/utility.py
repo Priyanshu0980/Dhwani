@@ -9,7 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils.embeds import send_error, send_success
+from utils.embeds import send_error, send_info, send_success
 from utils.permissions import is_server_or_bot_owner, is_staff_member
 
 if TYPE_CHECKING:
@@ -208,6 +208,156 @@ class UtilityCog(commands.Cog, name="Utility"):
         target = member or interaction.user
         await self._apply_nick_change(
             interaction, interaction.guild, interaction.user, target, nickname
+        )
+
+    # ------------------------------------------------------------------
+    # Avatar & Banner Utility Commands
+    # ------------------------------------------------------------------
+
+    @commands.hybrid_command(
+        name="avatar",
+        aliases=["av"],
+        description="Show a user's global Discord avatar.",
+    )
+    @app_commands.describe(user="User whose avatar to view (defaults to yourself).")
+    async def avatar_cmd(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        user: discord.User | None = None,
+    ) -> None:
+        target = user or ctx.author
+        asset = (target.avatar or target.default_avatar).with_size(1024)
+        await send_info(
+            ctx,
+            f"Global Avatar — {target.display_name}",
+            f"[Open High-Res (1024px)]({asset.url})",
+            image_url=asset.url,
+            footer=f"Dhwani • Requested by {ctx.author.display_name}",
+        )
+
+    @commands.hybrid_command(
+        name="banner",
+        description="Show a user's global Discord profile banner.",
+    )
+    @app_commands.describe(user="User whose global banner to view (defaults to yourself).")
+    async def banner_cmd(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        user: discord.User | None = None,
+    ) -> None:
+        target = user or ctx.author
+        try:
+            fetched = await self.bot.fetch_user(target.id)
+        except discord.HTTPException as exc:
+            await send_error(
+                ctx,
+                "Could Not Fetch User",
+                f"Failed to fetch profile banner: {exc}",
+                footer="Dhwani • Profile Viewer",
+            )
+            return
+
+        if fetched.banner is None:
+            await send_info(
+                ctx,
+                f"Global Banner — {fetched.display_name}",
+                f"{fetched.mention} does not have a global Discord profile banner set.",
+                footer=f"Dhwani • Requested by {ctx.author.display_name}",
+            )
+            return
+
+        banner_url = fetched.banner.with_size(1024).url
+        await send_info(
+            ctx,
+            f"Global Banner — {fetched.display_name}",
+            f"[Open High-Res (1024px)]({banner_url})",
+            image_url=banner_url,
+            footer=f"Dhwani • Requested by {ctx.author.display_name}",
+        )
+
+    @commands.hybrid_command(
+        name="serveravatar",
+        aliases=["sav"],
+        description="Show a member's server-specific avatar.",
+    )
+    @commands.guild_only()
+    @app_commands.describe(member="Member whose server avatar to view (defaults to yourself).")
+    async def server_avatar_cmd(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        member: discord.Member | None = None,
+    ) -> None:
+        if ctx.guild is None:
+            return
+        target = member or ctx.author
+        if not isinstance(target, discord.Member):
+            return
+
+        if target.guild_avatar is not None:
+            url = target.guild_avatar.with_size(1024).url
+            await send_info(
+                ctx,
+                f"Server Avatar — {target.display_name}",
+                f"[Open High-Res (1024px)]({url})",
+                image_url=url,
+                footer=f"Dhwani • {ctx.guild.name}",
+            )
+            return
+
+        global_asset = (target.avatar or target.default_avatar).with_size(1024)
+        await send_info(
+            ctx,
+            f"Server Avatar — {target.display_name}",
+            (
+                f"{target.mention} has no server-specific avatar in **{ctx.guild.name}** "
+                f"and is using their [default global avatar]({global_asset.url}) instead."
+            ),
+            image_url=global_asset.url,
+            footer=f"Dhwani • {ctx.guild.name}",
+        )
+
+    @commands.hybrid_command(
+        name="serverbanner",
+        aliases=["sbanner"],
+        description="Show a member's server-specific banner.",
+    )
+    @commands.guild_only()
+    @app_commands.describe(member="Member whose server banner to view (defaults to yourself).")
+    async def server_banner_cmd(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        member: discord.Member | None = None,
+    ) -> None:
+        if ctx.guild is None:
+            return
+        target = member or ctx.author
+        if not isinstance(target, discord.Member):
+            return
+
+        banner_asset = target.guild_banner
+        if banner_asset is None:
+            try:
+                fetched_member = await ctx.guild.fetch_member(target.id)
+                banner_asset = fetched_member.guild_banner
+            except discord.HTTPException:
+                banner_asset = None
+
+        if banner_asset is None:
+            await send_info(
+                ctx,
+                f"Server Banner — {target.display_name}",
+                f"{target.mention} does not have a server-specific banner set in **{ctx.guild.name}**.",
+                footer=f"Dhwani • {ctx.guild.name}",
+            )
+            return
+
+        url = banner_asset.with_size(1024).url
+        await send_info(
+            ctx,
+            f"Server Banner — {target.display_name}",
+            f"[Open High-Res (1024px)]({url})",
+            image_url=url,
+            footer=f"Dhwani • {ctx.guild.name}",
         )
 
 

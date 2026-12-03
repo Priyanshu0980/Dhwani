@@ -12,7 +12,7 @@ from discord.ext import commands
 from dotenv import load_dotenv
 
 from database import DEFAULT_PREFIX, Database
-from utils.embeds import send_error, send_info
+from utils.embeds import register_branding_db, send_error, send_info
 
 BOT_NAME = "Dhwani"
 
@@ -23,6 +23,7 @@ INITIAL_EXTENSIONS: tuple[str, ...] = (
     "cogs.chat",
     "cogs.afk",
     "cogs.utility",
+    "cogs.branding",
 )
 
 logger = logging.getLogger("dhwani")
@@ -63,6 +64,7 @@ class DhwaniBot(commands.Bot):
             help_command=None,
         )
         self.db = db
+        register_branding_db(db)
         self.default_status_text = (
             os.getenv("BOT_STATUS_TEXT", "music & vibes | ?help").strip()
             or "music & vibes | ?help"
@@ -107,7 +109,7 @@ class DhwaniBot(commands.Bot):
                         (
                             f"`{primary}join` • `{primary}247` • `{primary}play <query/url>`\n"
                             f"`{primary}play sp <query>` (Spotify) • `{primary}play yt <query>` (YouTube)\n"
-                            f"`{primary}pause` • `{primary}resume` • `{primary}skip` • `{primary}queue` • `{primary}stop`"
+                            f"`{primary}loop [track|queue]` • `{primary}shuffle` • `{primary}pause` • `{primary}resume` • `{primary}skip` • `{primary}queue` • `{primary}stop`"
                         ),
                     ),
                     (
@@ -120,17 +122,19 @@ class DhwaniBot(commands.Bot):
                         ),
                     ),
                     (
-                        "Prefixes & Config (Admins)",
+                        "Prefixes, Branding & AI Config (Admins)",
                         (
                             f"`{primary}prefix add <p>` • `{primary}prefix set <p>` • `{primary}prefix remove <p>` • `{primary}prefix list`\n"
-                            f"`{primary}activate [#channel]` • `{primary}disable [#channel]` • `{primary}proactive on/off` • `{primary}config`"
+                            f"`{primary}brand avatar/banner/bio/color/footer/reset` • `{primary}config`\n"
+                            f"`{primary}activate [#channel]` • `{primary}disable [#channel]` • `{primary}proactive on/off`"
                         ),
                     ),
                     (
-                        "AFK, Nickname & Chat",
+                        "Utility, AFK & Chat",
                         (
                             f"`{primary}afk [reason]` • `{primary}nick [@user] [name/reset]` • `{primary}ping`\n"
-                            "Mention or reply to me anywhere, or chat in activated channels."
+                            f"`{primary}avatar` (`av`) • `{primary}banner` • `{primary}serveravatar` (`sav`) • `{primary}serverbanner` (`sbanner`)\n"
+                            "Tag me, reply to me, or mention 'Dhwani' anywhere."
                         ),
                     ),
                 ],
@@ -187,6 +191,7 @@ class DhwaniBot(commands.Bot):
         try:
             await super().close()
         finally:
+            register_branding_db(None)
             await self.db.close()
 
     async def on_ready(self) -> None:

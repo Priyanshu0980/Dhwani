@@ -1,11 +1,14 @@
-"""Shared public Discord Components V2 card and embed helpers for Dhwani."""
+"""Shared public Discord Components V2 card and embed helpers with per-guild branding."""
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 import discord
 from discord.ext import commands
+
+if TYPE_CHECKING:
+    from database import Database
 
 COLOR_SUCCESS = 0x2ECC71
 COLOR_ERROR = 0xE74C3C
@@ -18,6 +21,56 @@ HAS_COMPONENTS_V2: bool = all(
     hasattr(discord.ui, attr)
     for attr in ("LayoutView", "Container", "TextDisplay", "Separator")
 )
+HAS_MEDIA_GALLERY: bool = hasattr(discord.ui, "MediaGallery") and hasattr(
+    discord, "MediaGalleryItem"
+)
+
+_branding_db: Database | None = None
+
+
+def register_branding_db(db: Database | None) -> None:
+    """Register the active Database instance for automatic per-guild branding."""
+    global _branding_db
+    _branding_db = db
+
+
+def _extract_guild_id(target: Any) -> int | None:
+    if isinstance(target, commands.Context):
+        return target.guild.id if target.guild else None
+    if isinstance(target, discord.Interaction):
+        return target.guild_id
+    if isinstance(target, discord.Message):
+        return target.guild.id if target.guild else None
+    guild = getattr(target, "guild", None)
+    if isinstance(guild, discord.Guild):
+        return guild.id
+    return None
+
+
+def _resolve_branding(
+    guild_id: int | None, color: int, footer: str
+) -> tuple[int, str]:
+    if guild_id is None or _branding_db is None:
+        return color, footer
+    branding = _branding_db.get_branding_cached(guild_id)
+    if branding is None:
+        return color, footer
+
+    resolved_color = (
+        branding.accent_color
+        if (branding.accent_color is not None and color in (COLOR_INFO, COLOR_NEUTRAL))
+        else color
+    )
+    resolved_footer = footer
+    if branding.footer_text:
+        if not footer or footer == DEFAULT_FOOTER:
+            resolved_footer = branding.footer_text
+        elif footer.startswith(f"{DEFAULT_FOOTER} • "):
+            suffix = footer[len(f"{DEFAULT_FOOTER} • ") :]
+            resolved_footer = f"{branding.footer_text} • {suffix}"
+        else:
+            resolved_footer = branding.footer_text
+    return resolved_color, resolved_footer
 
 
 def _make_embed(
@@ -28,19 +81,24 @@ def _make_embed(
     fields: Sequence[tuple[str, str]] | None = None,
     footer: str = DEFAULT_FOOTER,
     thumbnail_url: str | None = None,
+    image_url: str | None = None,
+    guild_id: int | None = None,
 ) -> discord.Embed:
+    resolved_color, resolved_footer = _resolve_branding(guild_id, color, footer)
     embed = discord.Embed(
         title=title,
         description=description or None,
-        color=discord.Color(color),
+        color=discord.Color(resolved_color),
     )
     if fields:
         for name, value in fields:
             embed.add_field(name=name, value=value, inline=False)
     if thumbnail_url:
         embed.set_thumbnail(url=thumbnail_url)
-    if footer:
-        embed.set_footer(text=footer)
+    if image_url:
+        embed.set_image(url=image_url)
+    if resolved_footer:
+        embed.set_footer(text=resolved_footer)
     return embed
 
 
@@ -49,9 +107,12 @@ def success_embed(
     description: str,
     *,
     footer: str = DEFAULT_FOOTER,
+    guild_id: int | None = None,
 ) -> discord.Embed:
     """Create a Green (0x2ECC71) fallback embed for successful actions."""
-    return _make_embed(title, description, COLOR_SUCCESS, footer=footer)
+    return _make_embed(
+        title, description, COLOR_SUCCESS, footer=footer, guild_id=guild_id
+    )
 
 
 def error_embed(
@@ -59,9 +120,12 @@ def error_embed(
     description: str,
     *,
     footer: str = DEFAULT_FOOTER,
+    guild_id: int | None = None,
 ) -> discord.Embed:
     """Create a Red (0xE74C3C) fallback embed for errors and warnings."""
-    return _make_embed(title, description, COLOR_ERROR, footer=footer)
+    return _make_embed(
+        title, description, COLOR_ERROR, footer=footer, guild_id=guild_id
+    )
 
 
 def info_embed(
@@ -69,9 +133,12 @@ def info_embed(
     description: str,
     *,
     footer: str = DEFAULT_FOOTER,
+    guild_id: int | None = None,
 ) -> discord.Embed:
-    """Create a Blue (0x3498DB) fallback embed for info/status responses."""
-    return _make_embed(title, description, COLOR_INFO, footer=footer)
+    """Create a Blue (0x3498DB) fallback embed (respecting guild branding color)."""
+    return _make_embed(
+        title, description, COLOR_INFO, footer=footer, guild_id=guild_id
+    )
 
 
 def neutral_embed(
@@ -79,9 +146,12 @@ def neutral_embed(
     description: str,
     *,
     footer: str = DEFAULT_FOOTER,
+    guild_id: int | None = None,
 ) -> discord.Embed:
-    """Create a Yellow (0xF1C40F) fallback embed for toggles and neutral notices."""
-    return _make_embed(title, description, COLOR_NEUTRAL, footer=footer)
+    """Create a Yellow (0xF1C40F) fallback embed (respecting guild branding color)."""
+    return _make_embed(
+        title, description, COLOR_NEUTRAL, footer=footer, guild_id=guild_id
+    )
 
 
 def build_card_view(
@@ -92,11 +162,14 @@ def build_card_view(
     fields: Sequence[tuple[str, str]] | None = None,
     footer: str = DEFAULT_FOOTER,
     thumbnail_url: str | None = None,
+    image_url: str | None = None,
+    guild_id: int | None = None,
 ) -> discord.ui.LayoutView | None:
     """Build a Discord Components V2 LayoutView card when supported by discord.py."""
     if not HAS_COMPONENTS_V2:
         return None
 
+    resolved_color, resolved_footer = _resolve_branding(guild_id, color, footer)
     items: list[Any] = []
     header_md = f"### {title}" if title else ""
     body_md = description.strip() if description else ""
@@ -136,15 +209,25 @@ def build_card_view(
         for name, value in fields:
             items.append(discord.ui.TextDisplay(f"**{name}**\n{value}"))
 
-    if footer:
+    if image_url:
+        if HAS_MEDIA_GALLERY:
+            items.append(
+                discord.ui.MediaGallery(discord.MediaGalleryItem(image_url))
+            )
+        else:
+            items.append(discord.ui.TextDisplay(f"[View Image]({image_url})"))
+
+    if resolved_footer:
         items.append(
             discord.ui.Separator(
                 visible=True, spacing=discord.SeparatorSpacing.small
             )
         )
-        items.append(discord.ui.TextDisplay(f"-# {footer}"))
+        items.append(discord.ui.TextDisplay(f"-# {resolved_footer}"))
 
-    container = discord.ui.Container(*items, accent_colour=discord.Color(color))
+    container = discord.ui.Container(
+        *items, accent_colour=discord.Color(resolved_color)
+    )
     view = discord.ui.LayoutView(timeout=None)
     view.add_item(container)
     return view
@@ -177,10 +260,12 @@ async def send_card(
     fields: Sequence[tuple[str, str]] | None = None,
     footer: str = DEFAULT_FOOTER,
     thumbnail_url: str | None = None,
+    image_url: str | None = None,
     view: discord.ui.View | None = None,
     reply: bool = False,
 ) -> discord.Message | None:
     """Send a public Components V2 card (or Embed if an interactive View/fallback is needed)."""
+    guild_id = _extract_guild_id(target)
     embed = _make_embed(
         title,
         description,
@@ -188,6 +273,8 @@ async def send_card(
         fields=fields,
         footer=footer,
         thumbnail_url=thumbnail_url,
+        image_url=image_url,
+        guild_id=guild_id,
     )
 
     if view is not None:
@@ -200,6 +287,8 @@ async def send_card(
         fields=fields,
         footer=footer,
         thumbnail_url=thumbnail_url,
+        image_url=image_url,
+        guild_id=guild_id,
     )
     if card_view is not None:
         try:
@@ -258,6 +347,7 @@ async def send_info(
     fields: Sequence[tuple[str, str]] | None = None,
     footer: str = DEFAULT_FOOTER,
     thumbnail_url: str | None = None,
+    image_url: str | None = None,
     reply: bool = False,
 ) -> discord.Message | None:
     return await send_card(
@@ -268,6 +358,7 @@ async def send_info(
         fields=fields,
         footer=footer,
         thumbnail_url=thumbnail_url,
+        image_url=image_url,
         reply=reply,
     )
 
