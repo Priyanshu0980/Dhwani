@@ -1,4 +1,4 @@
-# Dhwani — Multi-Server Discord Bot
+# Dhwani — Multi-Utility Discord Bot
 
 **Dhwani** is a modular, multi-server Discord bot built with `discord.py` (`commands.hybrid_command` + Cogs), **Discord Components V2** card layouts, and async SQLite (`aiosqlite`) persistence in `data/dhwani.db`.
 
@@ -9,11 +9,10 @@
    - Admins can customize Dhwani per server with `?brand avatar`, `?brand banner`, `?brand bio`, `?brand color <hex>`, `?brand footer <text>`, and `?brand reset`.
 2. **Unified Prefix Management (`cogs/setup.py`)**
    - `?` is permanent and non-removable; Server Administrators / Server Owner can manage up to **2 extra custom prefixes** (3 total) via `?prefix add`, `?prefix set`, `?prefix remove`, and `?prefix list`.
-3. **Tiered Role Management & Interactive Dropdown (`cogs/roles.py`)**
-   - Unified `?role` group:
-     - **Owner / Bot Owner:** `role bot-admin @user`, `role management @role`
-     - **Management / Owner:** `role staff @role`, `role set <name> @role [@staff_role]`, `role delete <name>` (blocks roles >= Dhwani's highest role or with dangerous permissions)
-     - **Staff / Management:** `role add <name> @user`, `role remove <name> @user`, `role list [@staff_role]`, and `?role @user` interactive multi-select dropdown + **Submit** button.
+3. **Tiered Role Management & Configuration (`cogs/config.py`, `cogs/roles.py`, `utils/logging_hooks.py`)**
+   - Strict hierarchy: **Dhwani > Management > Mod > Binded Perks**, blocking dangerous permissions and name collisions with `bot.all_commands`.
+   - `?config ...`: `bot-admin` (Owner/Admin only), `management`, `management-remove`, `management-list`, `mod @role <name>`, `mod-delete`, `mod-list [@role]`, `mod-add @role <a,b>`, `mod-remove @role <a,b>`, `role @role [name]`, `role-list`.
+   - Member-facing commands: `?{bind_name} @user` dynamic toggles, `?role add @user` and `?role remove @user` interactive dropdowns, and `log_role_action(...)` audit hook when `role_log_channel_id` is set.
 4. **Music Player (`cogs/music.py`)**
    - `?join`, `?247`, `?play <query/url>`, `?play sp <query>`, `?play yt <query>`, `?loop [track|queue]`, `?shuffle`, `?pause`, `?resume`, `?skip`, `?queue`, `?stop`.
    - Lazy-loads YouTube playlists (`list=`) and Spotify playlists/albums (`/playlist/`, `/album/`) up to 100 tracks.

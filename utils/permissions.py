@@ -1,13 +1,13 @@
-"""Tiered authorization and role-safety helpers for multi-server Dhwani commands."""
+"""Tiered authorization, hierarchy, and role-safety helpers for Dhwani."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterable
 
 import discord
 
 if TYPE_CHECKING:
-    from database import PerkRoleEntry
+    from database import BoundRoleEntry
     from main import DhwaniBot
 
 DANGEROUS_PERMISSIONS: tuple[str, ...] = (
@@ -39,11 +39,20 @@ def is_server_admin_or_owner(
     return isinstance(user, discord.Member) and user.guild_permissions.administrator
 
 
+async def is_owner_or_server_admin(
+    bot: DhwaniBot, guild: discord.Guild, user: discord.abc.User
+) -> bool:
+    """Return True if user is Server Owner, Bot Owner, or Server Administrator."""
+    if is_server_admin_or_owner(guild, user):
+        return True
+    return await bot.is_owner(user)
+
+
 async def is_bot_admin(
     bot: DhwaniBot, guild: discord.Guild, user: discord.abc.User
 ) -> bool:
-    """Return True if the user is Server Owner, Bot Owner, or a configured Bot Admin."""
-    if await is_server_or_bot_owner(bot, guild, user):
+    """Return True if user is Owner, Server Administrator, or a configured Bot Admin."""
+    if await is_owner_or_server_admin(bot, guild, user):
         return True
     return await bot.db.is_bot_admin(guild.id, user.id)
 
@@ -51,8 +60,8 @@ async def is_bot_admin(
 async def is_management_member(
     bot: DhwaniBot, guild: discord.Guild, member: discord.Member
 ) -> bool:
-    """Return True if member is Owner, Bot Admin, or holds a Management role."""
-    if await is_bot_admin(bot, guild, member):
+    """Return True if member is Owner, Server Admin, or holds a Management role."""
+    if await is_owner_or_server_admin(bot, guild, member):
         return True
     mgmt_ids = set(await bot.db.get_management_roles(guild.id))
     if not mgmt_ids:
@@ -60,43 +69,30 @@ async def is_management_member(
     return bool({r.id for r in member.roles} & mgmt_ids)
 
 
+async def get_member_mod_role_ids(
+    bot: DhwaniBot, guild: discord.Guild, member: discord.Member
+) -> set[int]:
+    """Return the subset of configured Mod role IDs held by member."""
+    mod_entries = await bot.db.get_mod_roles(guild.id)
+    mod_ids = {entry.role_id for entry in mod_entries}
+    if not mod_ids:
+        return set()
+    return {r.id for r in member.roles} & mod_ids
+
+
 async def is_staff_member(
     bot: DhwaniBot, guild: discord.Guild, member: discord.Member
 ) -> bool:
-    """Return True if member is Management+ or holds a configured Staff role."""
+    """Return True if member is Management+ or holds a configured Mod role."""
     if await is_management_member(bot, guild, member):
         return True
-    staff_ids = set(await bot.db.get_staff_roles(guild.id))
-    if not staff_ids:
-        return False
-    return bool({r.id for r in member.roles} & staff_ids)
-
-
-async def can_assign_perk(
-    bot: DhwaniBot,
-    guild: discord.Guild,
-    member: discord.Member,
-    perk: PerkRoleEntry,
-) -> bool:
-    """Return True if member's tier/staff role allows assigning this bound perk."""
-    if await is_management_member(bot, guild, member):
-        return True
-
-    member_role_ids = {r.id for r in member.roles}
-    staff_ids = set(await bot.db.get_staff_roles(guild.id))
-    held_staff = member_role_ids & staff_ids
-    if not held_staff:
-        return False
-
-    if perk.staff_role_id is None:
-        return True
-    return perk.staff_role_id in held_staff
+    return bool(await get_member_mod_role_ids(bot, guild, member))
 
 
 def check_perk_role_safety(
     guild: discord.Guild, role: discord.Role
 ) -> tuple[bool, str | None]:
-    """Validate that a role is safe and within Dhwani's hierarchy to bind/assign."""
+    """Validate that a role is safe and strictly below Dhwani's highest role."""
     if role.is_default() or role.managed:
         return False, "Managed or `@everyone` roles cannot be added."
 
@@ -118,4 +114,76 @@ def check_perk_role_safety(
             f"{role.mention} has dangerous permission(s): {formatted}.",
         )
 
+    return True, None
+
+
+def validate_management_hierarchy(
+    guild: discord.Guild,
+    role: discord.Role,
+    mod_entries: Iterable[BoundRoleEntry],
+    binded_entries: Iterable[BoundRoleEntry],
+) -> tuple[bool, str | None]:
+    """Management roles must sit strictly above all Mod and Binded roles."""
+    for entry in mod_entries:
+        mod_role = guild.get_role(entry.role_id)
+        if mod_role and role.position <= mod_role.position:
+            return (
+                False,
+                f"Management role {role.mention} must be positioned strictly **above** Mod role {mod_role.mention}.",
+            )
+    for entry in binded_entries:
+        binded_role = guild.get_role(entry.role_id)
+        if binded_role and role.position <= binded_role.position:
+            return (
+                False,
+                f"Management role {role.mention} must be positioned strictly **above** Binded role {binded_role.mention}.",
+            )
+    return True, None
+
+
+def validate_mod_hierarchy(
+    guild: discord.Guild,
+    role: discord.Role,
+    mgmt_role_ids: Iterable[int],
+    binded_entries: Iterable[BoundRoleEntry],
+) -> tuple[bool, str | None]:
+    """Mod roles must sit strictly below Management roles and above Binded roles."""
+    for rid in mgmt_role_ids:
+        mgmt_role = guild.get_role(rid)
+        if mgmt_role and role.position >= mgmt_role.position:
+            return (
+                False,
+                f"Mod role {role.mention} must be positioned strictly **below** Management role {mgmt_role.mention}.",
+            )
+    for entry in binded_entries:
+        binded_role = guild.get_role(entry.role_id)
+        if binded_role and role.position <= binded_role.position:
+            return (
+                False,
+                f"Mod role {role.mention} must be positioned strictly **above** Binded role {binded_role.mention}.",
+            )
+    return True, None
+
+
+def validate_binded_hierarchy(
+    guild: discord.Guild,
+    role: discord.Role,
+    mgmt_role_ids: Iterable[int],
+    mod_entries: Iterable[BoundRoleEntry],
+) -> tuple[bool, str | None]:
+    """Binded roles must sit strictly below all Management and Mod roles."""
+    for rid in mgmt_role_ids:
+        mgmt_role = guild.get_role(rid)
+        if mgmt_role and role.position >= mgmt_role.position:
+            return (
+                False,
+                f"Binded role {role.mention} must be positioned strictly **below** Management role {mgmt_role.mention}.",
+            )
+    for entry in mod_entries:
+        mod_role = guild.get_role(entry.role_id)
+        if mod_role and role.position >= mod_role.position:
+            return (
+                False,
+                f"Binded role {role.mention} must be positioned strictly **below** Mod role {mod_role.mention}.",
+            )
     return True, None

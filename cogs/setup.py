@@ -1,16 +1,15 @@
-"""Unified prefix management (?prefix ...) and server config viewer."""
+"""Unified prefix management (?prefix add/set/remove/list)."""
 
 from __future__ import annotations
 
 import logging
 from typing import TYPE_CHECKING
 
-import discord
 from discord import app_commands
 from discord.ext import commands
 
 from utils.embeds import send_error, send_info, send_success
-from utils.permissions import is_management_member, is_server_admin_or_owner
+from utils.permissions import is_server_admin_or_owner
 
 if TYPE_CHECKING:
     from main import DhwaniBot
@@ -32,7 +31,7 @@ def _validate_prefix(raw: str) -> tuple[str | None, str | None]:
 
 
 class SetupCog(commands.Cog, name="Setup"):
-    """Unified ?prefix group and ?config overview."""
+    """Unified ?prefix command group for Server Administrators."""
 
     def __init__(self, bot: DhwaniBot) -> None:
         self.bot = bot
@@ -53,10 +52,6 @@ class SetupCog(commands.Cog, name="Setup"):
             )
             return False
         return True
-
-    # ------------------------------------------------------------------
-    # Unified Prefix Command Group (?prefix add/set/remove/list)
-    # ------------------------------------------------------------------
 
     @commands.hybrid_group(
         name="prefix",
@@ -163,87 +158,6 @@ class SetupCog(commands.Cog, name="Setup"):
             f"Active Prefixes — {ctx.guild.name}",
             "\n".join(lines),
             footer=f"Dhwani • {len(prefixes)}/3 prefixes active",
-        )
-
-    # ------------------------------------------------------------------
-    # Server Configuration Overview
-    # ------------------------------------------------------------------
-
-    @commands.hybrid_command(
-        name="config",
-        description="View all Dhwani settings configured for this server.",
-    )
-    @commands.guild_only()
-    async def view_config(self, ctx: commands.Context[DhwaniBot]) -> None:
-        if ctx.guild is None or not isinstance(ctx.author, discord.Member):
-            return
-        if not (
-            is_server_admin_or_owner(ctx.guild, ctx.author)
-            or await is_management_member(self.bot, ctx.guild, ctx.author)
-        ):
-            await send_error(
-                ctx,
-                "Permission Denied",
-                "Only **Server Admins**, **Management**, **Bot Admins**, or the **Server Owner** can view server configuration.",
-            )
-            return
-
-        guild = ctx.guild
-        settings = await self.bot.db.get_guild_settings(guild.id)
-
-        def _fmt_role(role_id: int) -> str:
-            role = guild.get_role(role_id)
-            return role.mention if role else f"`Deleted Role ({role_id})`"
-
-        def _fmt_channel(channel_id: int) -> str:
-            channel = guild.get_channel(channel_id)
-            return channel.mention if channel else f"`Deleted Channel ({channel_id})`"
-
-        prefix_text = ", ".join(f"`{p}`" for p in settings.prefixes)
-        admin_text = (
-            ", ".join(f"<@{uid}>" for uid in settings.bot_admins)
-            if settings.bot_admins
-            else "None extra (Server Owner & Bot Owner always allowed)"
-        )
-        mgmt_text = (
-            ", ".join(_fmt_role(rid) for rid in settings.management_roles)
-            if settings.management_roles
-            else "None configured"
-        )
-        staff_text = (
-            ", ".join(_fmt_role(rid) for rid in settings.staff_roles)
-            if settings.staff_roles
-            else "None configured"
-        )
-        perk_lines = []
-        for entry in settings.perk_roles:
-            scope = _fmt_role(entry.staff_role_id) if entry.staff_role_id else "All Staff"
-            perk_lines.append(f"• `{entry.alias_name}` -> {_fmt_role(entry.role_id)} ({scope})")
-        perk_text = "\n".join(perk_lines) if perk_lines else "None configured"
-        chat_text = (
-            ", ".join(_fmt_channel(cid) for cid in settings.chat_channels)
-            if settings.chat_channels
-            else "None (responds to `@mentions` and replies only)"
-        )
-
-        await send_info(
-            ctx,
-            f"Dhwani Configuration — {guild.name}",
-            "All settings below are isolated to this server.",
-            fields=[
-                ("Prefixes", prefix_text),
-                ("Bot Admins", admin_text),
-                ("Management Roles", mgmt_text),
-                ("Staff Roles", staff_text),
-                ("Bound Roles", perk_text),
-                ("Activated AI Channels", chat_text),
-                (
-                    "Modes",
-                    f"24/7 Music: **{'ON' if settings.always_on_247 else 'OFF'}** • "
-                    f"Proactive Chat: **{'ON' if settings.proactive_enabled else 'OFF'}**",
-                ),
-            ],
-            footer="Dhwani • Server Configuration",
         )
 
 

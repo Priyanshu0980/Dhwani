@@ -204,9 +204,21 @@ class ChatCog(commands.Cog, name="Chat"):
         return text
 
     async def _is_command_message(self, message: discord.Message) -> bool:
-        """Avoid triggering AI chat on valid prefix commands."""
+        """Avoid triggering AI chat on valid prefix commands or ?<bind_name> toggles."""
         ctx = await self.bot.get_context(message)
-        return bool(ctx.valid)
+        if ctx.valid:
+            return True
+        if message.guild is None:
+            return False
+        prefixes = await self.bot.db.get_prefixes(message.guild.id)
+        matched = next((p for p in prefixes if message.content.startswith(p)), None)
+        if matched is None:
+            return False
+        remainder = message.content[len(matched) :].strip()
+        if not remainder:
+            return False
+        alias = remainder.split()[0].lower()
+        return (await self.bot.db.bind_name_owner(message.guild.id, alias)) is not None
 
     async def _resolve_reply_context(
         self, message: discord.Message

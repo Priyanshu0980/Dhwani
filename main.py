@@ -13,11 +13,13 @@ from dotenv import load_dotenv
 
 from database import DEFAULT_PREFIX, Database
 from utils.embeds import register_branding_db, send_error, send_info
+from utils.logging_hooks import register_logging_db
 
 BOT_NAME = "Dhwani"
 
 INITIAL_EXTENSIONS: tuple[str, ...] = (
     "cogs.setup",
+    "cogs.config",
     "cogs.roles",
     "cogs.music",
     "cogs.chat",
@@ -65,6 +67,7 @@ class DhwaniBot(commands.Bot):
         )
         self.db = db
         register_branding_db(db)
+        register_logging_db(db)
         self.default_status_text = (
             os.getenv("BOT_STATUS_TEXT", "music & vibes | ?help").strip()
             or "music & vibes | ?help"
@@ -113,19 +116,19 @@ class DhwaniBot(commands.Bot):
                         ),
                     ),
                     (
-                        "Tiered Roles (`?role`)",
+                        "Role Management (`?role` & `?config`)",
                         (
-                            f"`{primary}role @user` (interactive dropdown) • `{primary}role list [@staff]`\n"
-                            f"`{primary}role add <name> @user` • `{primary}role remove <name> @user`\n"
-                            f"`{primary}role set <name> @role [@staff]` • `{primary}role staff @role`\n"
-                            f"`{primary}role management @role` • `{primary}role bot-admin @user`"
+                            f"`{primary}role add @user` • `{primary}role remove @user` (interactive dropdowns)\n"
+                            f"`{primary}<bind_name> @user` (instant toggle for Mod / Binded roles)\n"
+                            f"`{primary}config` • `{primary}config bot-admin @user` • `{primary}config management @role`\n"
+                            f"`{primary}config mod @role <name>` • `{primary}config mod-add/@remove` • `{primary}config role @role [name]`"
                         ),
                     ),
                     (
                         "Prefixes, Branding & AI Config (Admins)",
                         (
                             f"`{primary}prefix add <p>` • `{primary}prefix set <p>` • `{primary}prefix remove <p>` • `{primary}prefix list`\n"
-                            f"`{primary}brand avatar/banner/bio/color/footer/reset` • `{primary}config`\n"
+                            f"`{primary}brand avatar/banner/bio/color/footer/reset`\n"
                             f"`{primary}activate [#channel]` • `{primary}disable [#channel]` • `{primary}proactive on/off`"
                         ),
                     ),
@@ -192,6 +195,7 @@ class DhwaniBot(commands.Bot):
             await super().close()
         finally:
             register_branding_db(None)
+            register_logging_db(None)
             await self.db.close()
 
     async def on_ready(self) -> None:

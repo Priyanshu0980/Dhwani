@@ -1,4 +1,4 @@
-"""Unified tiered role management cog (?role group & interactive multi-select dropdown)."""
+"""Member-facing role toggles (?<bind_name> @user) and ?role add/remove dropdowns."""
 
 from __future__ import annotations
 
@@ -14,16 +14,14 @@ from utils.embeds import (
     info_embed,
     send_error,
     send_info,
-    send_neutral,
     send_success,
     success_embed,
 )
+from utils.logging_hooks import log_role_action
 from utils.permissions import (
-    can_assign_perk,
     check_perk_role_safety,
+    get_member_mod_role_ids,
     is_management_member,
-    is_server_or_bot_owner,
-    is_staff_member,
 )
 
 if TYPE_CHECKING:
@@ -32,32 +30,33 @@ if TYPE_CHECKING:
 logger = logging.getLogger("dhwani.roles")
 
 
-class RoleAssignSelect(discord.ui.Select):
-    """Multi-select dropdown listing roles the invoker can assign/remove."""
+class RoleActionSelect(discord.ui.Select):
+    """Multi-select dropdown listing roles available to add or remove."""
 
     def __init__(
         self,
         options: list[discord.SelectOption],
-        preselected_ids: set[int],
+        mode: Literal["add", "remove"],
     ) -> None:
+        verb = "add" if mode == "add" else "remove"
         super().__init__(
-            placeholder="Select roles to assign (unselect to remove)...",
-            min_values=0,
+            placeholder=f"Select role(s) to {verb}...",
+            min_values=1,
             max_values=len(options),
             options=options,
         )
-        self.preselected_ids = preselected_ids
 
     async def callback(self, interaction: discord.Interaction) -> None:
         view = self.view
-        if not isinstance(view, RoleMenuView):
+        if not isinstance(view, RoleActionView):
             return
         if interaction.user.id != view.invoker_id:
             await interaction.response.send_message(
                 embed=error_embed(
                     "Not Your Menu",
-                    f"Only <@{view.invoker_id}> can interact with this role menu.",
-                )
+                    f"Only <@{view.invoker_id}> can interact with this menu.",
+                ),
+                ephemeral=True,
             )
             return
 
@@ -65,8 +64,8 @@ class RoleAssignSelect(discord.ui.Select):
         await interaction.response.defer()
 
 
-class RoleMenuView(discord.ui.View):
-    """Interactive dropdown + Submit button for ?role @user."""
+class RoleActionView(discord.ui.View):
+    """Interactive multi-select dropdown + Submit button for ?role add/remove @user."""
 
     def __init__(
         self,
@@ -74,40 +73,41 @@ class RoleMenuView(discord.ui.View):
         guild_id: int,
         invoker_id: int,
         target_member_id: int,
-        assignable_roles: list[tuple[str, discord.Role]],
-        initial_assigned_ids: set[int],
+        mode: Literal["add", "remove"],
+        candidates: list[tuple[str, discord.Role]],
     ) -> None:
-        super().__init__(timeout=120)
+        super().__init__(timeout=60)
         self.bot = bot
         self.guild_id = guild_id
         self.invoker_id = invoker_id
         self.target_member_id = target_member_id
-        self.assignable_roles = assignable_roles
-        self.selected_role_ids: set[int] = set(initial_assigned_ids)
+        self.mode = mode
+        self.candidates = candidates[:25]
+        self.selected_role_ids: set[int] = set()
+        self.message: discord.Message | None = None
 
-        options: list[discord.SelectOption] = []
-        for label, role in assignable_roles[:25]:
-            has_role = role.id in initial_assigned_ids
-            options.append(
-                discord.SelectOption(
-                    label=label[:100],
-                    value=str(role.id),
-                    description=(
-                        f"@{role.name} • Currently assigned"
-                        if has_role
-                        else f"@{role.name} • Not assigned"
-                    )[:100],
-                    default=has_role,
-                )
+        options = [
+            discord.SelectOption(
+                label=label[:100],
+                value=str(role.id),
+                description=f"@{role.name}"[:100],
             )
-
-        self.select_menu = RoleAssignSelect(options, initial_assigned_ids)
-        self.add_item(self.select_menu)
+            for label, role in self.candidates
+        ]
+        self.add_item(RoleActionSelect(options, mode))
 
     def _disable_all(self) -> None:
         for child in self.children:
             if hasattr(child, "disabled"):
                 child.disabled = True  # type: ignore[attr-defined]
+
+    async def on_timeout(self) -> None:
+        self._disable_all()
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
 
     @discord.ui.button(label="Submit", style=discord.ButtonStyle.success, row=1)
     async def submit_button(
@@ -118,13 +118,25 @@ class RoleMenuView(discord.ui.View):
                 embed=error_embed(
                     "Not Your Menu",
                     f"Only <@{self.invoker_id}> can submit these role changes.",
-                )
+                ),
+                ephemeral=True,
+            )
+            return
+
+        if not self.selected_role_ids:
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "No Roles Selected",
+                    "Pick at least one role from the dropdown before clicking **Submit**.",
+                ),
+                ephemeral=True,
             )
             return
 
         guild = interaction.guild
-        if guild is None:
+        if guild is None or not isinstance(interaction.user, discord.Member):
             return
+
         target_member = guild.get_member(self.target_member_id)
         if target_member is None:
             self._disable_all()
@@ -152,49 +164,47 @@ class RoleMenuView(discord.ui.View):
             self.stop()
             return
 
-        current_member_role_ids = {r.id for r in target_member.roles}
-        to_add: list[discord.Role] = []
-        to_remove: list[discord.Role] = []
+        member_role_ids = {r.id for r in target_member.roles}
+        roles_to_apply: list[discord.Role] = []
         skipped: list[str] = []
 
-        for label, role in self.assignable_roles[:25]:
-            fresh_role = guild.get_role(role.id)
-            if fresh_role is None:
+        for _, role in self.candidates:
+            if role.id not in self.selected_role_ids:
                 continue
-            should_have = fresh_role.id in self.selected_role_ids
-            currently_has = fresh_role.id in current_member_role_ids
-            if should_have == currently_has:
+            fresh = guild.get_role(role.id)
+            if fresh is None:
                 continue
-
-            safe, reason = check_perk_role_safety(guild, fresh_role)
+            safe, reason = check_perk_role_safety(guild, fresh)
             if not safe:
-                skipped.append(f"{fresh_role.mention} ({reason})")
+                skipped.append(f"{fresh.mention} ({reason})")
                 continue
+            if self.mode == "add" and fresh.id not in member_role_ids:
+                roles_to_apply.append(fresh)
+            elif self.mode == "remove" and fresh.id in member_role_ids:
+                roles_to_apply.append(fresh)
 
-            if should_have:
-                to_add.append(fresh_role)
-            else:
-                to_remove.append(fresh_role)
-
-        if not to_add and not to_remove and not skipped:
+        if not roles_to_apply:
             self._disable_all()
+            msg = (
+                "No eligible roles were modified."
+                if not skipped
+                else "Skipped roles: " + "; ".join(skipped)
+            )
             await interaction.response.edit_message(
-                embed=info_embed(
-                    "No Changes Made",
-                    f"{target_member.mention}'s roles are unchanged.",
-                    footer="Dhwani • Role Manager",
-                ),
+                embed=info_embed("No Changes Applied", msg, footer="Dhwani • Role Manager"),
                 view=self,
             )
             self.stop()
             return
 
-        audit_reason = f"Interactive role menu submitted by {interaction.user} ({interaction.user.id})"
+        audit_reason = f"Role {self.mode} menu by {interaction.user} ({interaction.user.id})"
         try:
-            if to_add:
-                await target_member.add_roles(*to_add, reason=audit_reason)
-            if to_remove:
-                await target_member.remove_roles(*to_remove, reason=audit_reason)
+            if self.mode == "add":
+                await target_member.add_roles(*roles_to_apply, reason=audit_reason)
+                added, removed = roles_to_apply, []
+            else:
+                await target_member.remove_roles(*roles_to_apply, reason=audit_reason)
+                added, removed = [], roles_to_apply
         except discord.Forbidden:
             self._disable_all()
             await interaction.response.edit_message(
@@ -208,7 +218,7 @@ class RoleMenuView(discord.ui.View):
             self.stop()
             return
         except discord.HTTPException as exc:
-            logger.exception("Failed interactive role update for %s", target_member.id)
+            logger.exception("Interactive role %s failed for %s", self.mode, target_member.id)
             self._disable_all()
             await interaction.response.edit_message(
                 embed=error_embed(
@@ -221,20 +231,30 @@ class RoleMenuView(discord.ui.View):
             self.stop()
             return
 
-        summary_lines: list[str] = [f"Updated roles for {target_member.mention}:"]
-        if to_add:
-            summary_lines.append("**Added:** " + ", ".join(r.mention for r in to_add))
-        if to_remove:
-            summary_lines.append("**Removed:** " + ", ".join(r.mention for r in to_remove))
+        await log_role_action(
+            guild,
+            interaction.user,
+            target_member,
+            added_roles=added,
+            removed_roles=removed,
+            source_command=f"role {self.mode}",
+            db=self.bot.db,
+        )
+
+        verb = "Added" if self.mode == "add" else "Removed"
+        prep = "to" if self.mode == "add" else "from"
+        desc = f"**{verb} {prep} {target_member.mention}:** " + ", ".join(
+            r.mention for r in roles_to_apply
+        )
         if skipped:
-            summary_lines.append("**Skipped:** " + "; ".join(skipped))
+            desc += "\n**Skipped:** " + "; ".join(skipped)
 
         self._disable_all()
         await interaction.response.edit_message(
             embed=success_embed(
-                "Roles Updated",
-                "\n".join(summary_lines),
-                footer=f"Dhwani • Updated by {interaction.user.display_name}",
+                f"Roles {verb}",
+                desc,
+                footer=f"Dhwani • Staff: {interaction.user.display_name}",
             ),
             view=self,
         )
@@ -242,599 +262,380 @@ class RoleMenuView(discord.ui.View):
 
 
 class RolesCog(commands.Cog, name="Roles"):
-    """Unified ?role command group with tiered permissions and interactive menu."""
+    """Tiered dynamic toggle commands (?<bind_name> @user) and ?role add/remove."""
 
     def __init__(self, bot: DhwaniBot) -> None:
         self.bot = bot
 
-    async def _role_name_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        if interaction.guild_id is None:
-            return []
-        entries = await self.bot.db.get_perk_roles_detailed(interaction.guild_id)
-        needle = current.strip().lower()
-        choices = [
-            app_commands.Choice(name=e.alias_name[:100], value=e.alias_name[:100])
-            for e in entries
-            if needle in e.alias_name.lower()
-        ]
-        return choices[:25]
-
-    async def _collect_assignable_roles(
+    async def _collect_manageable_roles(
         self, guild: discord.Guild, invoker: discord.Member
     ) -> list[tuple[str, discord.Role]]:
-        """Collect all bound perk roles (and Staff roles for Management+) invoker may assign."""
-        entries = await self.bot.db.get_perk_roles_detailed(guild.id)
-        result: list[tuple[str, discord.Role]] = []
-        seen_role_ids: set[int] = set()
+        """Collect all Mod and/or Binded roles that invoker is authorized to manage."""
+        is_mgmt = await is_management_member(self.bot, guild, invoker)
+        items: list[tuple[str, discord.Role]] = []
+        seen_ids: set[int] = set()
 
-        for entry in entries:
-            if not await can_assign_perk(self.bot, guild, invoker, entry):
-                continue
+        if is_mgmt:
+            mod_entries = await self.bot.db.get_mod_roles(guild.id)
+            for entry in mod_entries:
+                role = guild.get_role(entry.role_id)
+                if role is None or role.id in seen_ids:
+                    continue
+                safe, _ = check_perk_role_safety(guild, role)
+                if not safe:
+                    continue
+                seen_ids.add(role.id)
+                items.append((f"[Mod] {entry.bind_name} (@{role.name})", role))
+
+            binded_entries = await self.bot.db.get_binded_roles(guild.id)
+        else:
+            held_mod_ids = await get_member_mod_role_ids(self.bot, guild, invoker)
+            if not held_mod_ids:
+                return []
+            binded_entries = await self.bot.db.get_mod_allowed_binded_roles(
+                guild.id, held_mod_ids
+            )
+
+        for entry in binded_entries:
             role = guild.get_role(entry.role_id)
-            if role is None or role.id in seen_role_ids:
+            if role is None or role.id in seen_ids:
                 continue
             safe, _ = check_perk_role_safety(guild, role)
             if not safe:
                 continue
-            seen_role_ids.add(role.id)
-            result.append((entry.alias_name, role))
+            seen_ids.add(role.id)
+            items.append((f"{entry.bind_name} (@{role.name})", role))
 
-        if await is_management_member(self.bot, guild, invoker):
-            for staff_rid in await self.bot.db.get_staff_roles(guild.id):
-                if staff_rid in seen_role_ids:
-                    continue
-                staff_role = guild.get_role(staff_rid)
-                if staff_role is None:
-                    continue
-                if guild.me.top_role <= staff_role or staff_role.is_default() or staff_role.managed:
-                    continue
-                seen_role_ids.add(staff_role.id)
-                result.append((f"Staff: {staff_role.name}", staff_role))
+        return items
 
-        return result[:25]
+    @staticmethod
+    async def _resolve_target_member(
+        guild: discord.Guild, message: discord.Message, args: list[str]
+    ) -> discord.Member | None:
+        if message.mentions:
+            target = message.mentions[0]
+            if isinstance(target, discord.Member):
+                return target
+            return guild.get_member(target.id)
 
-    async def _modify_bound_or_staff_role(
+        if not args:
+            return None
+        raw_id = args[0].strip("<@!>")
+        if not raw_id.isdigit():
+            return None
+        member_id = int(raw_id)
+        member = guild.get_member(member_id)
+        if member is not None:
+            return member
+        try:
+            return await guild.fetch_member(member_id)
+        except (discord.NotFound, discord.HTTPException):
+            return None
+
+    async def _toggle_role_via_bind(
         self,
-        ctx: commands.Context[DhwaniBot],
-        name: str,
-        member: discord.Member,
-        action: Literal["add", "remove"],
+        message: discord.Message,
+        guild: discord.Guild,
+        invoker: discord.Member,
+        target_member: discord.Member,
+        role_id: int,
+        bind_name: str,
+        source_cmd: str,
     ) -> None:
-        guild = ctx.guild
-        if guild is None or not isinstance(ctx.author, discord.Member):
-            await send_error(ctx, "Server Only", "This command can only be used inside a server.")
-            return
-
-        if not await is_staff_member(self.bot, guild, ctx.author):
-            await send_error(
-                ctx,
-                "Permission Denied",
-                "You need a configured **Staff Role**, **Management Role**, **Bot Admin**, or **Server Owner** status.",
-                footer="Dhwani • Role Manager",
-            )
-            return
-
-        clean_name = name.strip()
-        target_role: discord.Role | None = None
-        display_label = clean_name
-
-        perk_entry = await self.bot.db.get_perk_role_entry(guild.id, clean_name)
-        if perk_entry is not None:
-            if not await can_assign_perk(self.bot, guild, ctx.author, perk_entry):
-                await send_error(
-                    ctx,
-                    "Tier Restricted",
-                    f"Your staff tier is not authorized to manage `{perk_entry.alias_name}`.",
-                    footer="Dhwani • Role Manager",
-                )
-                return
-            target_role = guild.get_role(perk_entry.role_id)
-            display_label = perk_entry.alias_name
-        elif await is_management_member(self.bot, guild, ctx.author):
-            # Allow Management / Owner to grant/revoke configured Staff roles by name or mention.
-            raw_rid = clean_name.strip("<@&>")
-            for staff_rid in await self.bot.db.get_staff_roles(guild.id):
-                sr = guild.get_role(staff_rid)
-                if sr and (
-                    sr.name.lower() == clean_name.lower()
-                    or (raw_rid.isdigit() and int(raw_rid) == sr.id)
-                ):
-                    target_role = sr
-                    display_label = sr.name
-                    break
-
+        target_role = guild.get_role(role_id)
         if target_role is None:
             await send_error(
-                ctx,
+                message.channel,
                 "Role Not Found",
-                f"Could not find a bound role named `{clean_name}` in **{guild.name}**.",
+                f"The role bound to `{bind_name}` (`{role_id}`) no longer exists in **{guild.name}**.",
                 footer="Dhwani • Role Manager",
             )
             return
 
         if not guild.me.guild_permissions.manage_roles:
             await send_error(
-                ctx,
+                message.channel,
                 "Bot Missing Permission",
                 "Dhwani needs the **Manage Roles** permission in this server.",
                 footer="Dhwani • Role Manager",
             )
             return
 
-        if perk_entry is not None:
-            safe, safety_reason = check_perk_role_safety(guild, target_role)
-            if not safe:
-                await send_error(
-                    ctx,
-                    "Role Blocked",
-                    safety_reason or "This role cannot be modified by Dhwani.",
-                    footer="Dhwani • Role Manager",
-                )
-                return
-        elif guild.me.top_role <= target_role:
+        safe, safety_reason = check_perk_role_safety(guild, target_role)
+        if not safe:
             await send_error(
-                ctx,
-                "Role Hierarchy Conflict",
-                f"Dhwani's highest role ({guild.me.top_role.mention}) must be above {target_role.mention}.",
+                message.channel,
+                "Role Blocked",
+                safety_reason or "This role cannot be modified by Dhwani.",
                 footer="Dhwani • Role Manager",
             )
             return
 
-        has_role = target_role in member.roles
-        if action == "add" and has_role:
-            await send_error(
-                ctx,
-                "Already Assigned",
-                f"{member.mention} already has {target_role.mention}.",
-                footer="Dhwani • Role Manager",
-            )
-            return
-        if action == "remove" and not has_role:
-            await send_error(
-                ctx,
-                "Role Not Present",
-                f"{member.mention} does not have {target_role.mention}.",
-                footer="Dhwani • Role Manager",
-            )
-            return
-
-        reason = f"Role '{display_label}' {action}ed by {ctx.author} ({ctx.author.id})"
+        has_role = target_role in target_member.roles
+        reason = f"Dynamic toggle '{bind_name}' by {invoker} ({invoker.id})"
         try:
-            if action == "add":
-                await member.add_roles(target_role, reason=reason)
+            if has_role:
+                await target_member.remove_roles(target_role, reason=reason)
+                added, removed = [], [target_role]
+                title = "Role Removed"
+                verb = "removed from"
             else:
-                await member.remove_roles(target_role, reason=reason)
+                await target_member.add_roles(target_role, reason=reason)
+                added, removed = [target_role], []
+                title = "Role Added"
+                verb = "added to"
         except discord.Forbidden:
             await send_error(
-                ctx,
+                message.channel,
                 "Permission Error",
                 f"Discord rejected the role update for {target_role.mention}. Check Dhwani's role position.",
                 footer="Dhwani • Role Manager",
             )
             return
         except discord.HTTPException as exc:
-            logger.exception("Failed to %s role %s for %s", action, target_role.id, member.id)
+            logger.exception("Toggle role %s failed for %s", target_role.id, target_member.id)
             await send_error(
-                ctx,
+                message.channel,
                 "Discord API Error",
                 f"Could not update role: {exc}",
                 footer="Dhwani • Role Manager",
             )
             return
 
-        title = "Role Added" if action == "add" else "Role Removed"
-        verb = "added to" if action == "add" else "removed from"
+        await log_role_action(
+            guild,
+            invoker,
+            target_member,
+            added_roles=added,
+            removed_roles=removed,
+            source_command=source_cmd,
+            db=self.bot.db,
+        )
+
         await send_success(
-            ctx,
+            message.channel,
             title,
-            f"{target_role.mention} (`{display_label}`) has been **{verb}** {member.mention}.",
-            footer=f"Dhwani • Staff: {ctx.author.display_name}",
+            f"{target_role.mention} (`{bind_name}`) has been **{verb}** {target_member.mention}.",
+            footer=f"Dhwani • Staff: {invoker.display_name}",
         )
 
     # ------------------------------------------------------------------
-    # Unified ?role Command Group (+ Interactive ?role @user)
+    # Dynamic ?<bind_name> @user Listener (Mod & Binded Roles)
+    # ------------------------------------------------------------------
+
+    @commands.Cog.listener("on_message")
+    async def handle_dynamic_role_toggle(self, message: discord.Message) -> None:
+        """Listen for ?<mod-bind-name> @user and ?<perk-bind-name> @user toggles."""
+        if message.author.bot or message.guild is None:
+            return
+        if not isinstance(message.author, discord.Member):
+            return
+
+        prefixes = await self.bot.db.get_prefixes(message.guild.id)
+        matched_prefix = next(
+            (p for p in prefixes if message.content.startswith(p)), None
+        )
+        if matched_prefix is None:
+            return
+
+        remainder = message.content[len(matched_prefix) :].strip()
+        if not remainder:
+            return
+
+        parts = remainder.split()
+        alias = parts[0].lower()
+
+        # Built-in bot commands & aliases always take priority over dynamic binds.
+        if alias in self.bot.all_commands:
+            return
+
+        guild = message.guild
+        invoker = message.author
+        is_mgmt = await is_management_member(self.bot, guild, invoker)
+
+        # 1. Check Mod role bind name (Owner / Admins / Management only).
+        mod_entry = await self.bot.db.get_mod_role_by_name(guild.id, alias)
+        if mod_entry is not None:
+            if not is_mgmt:
+                await send_error(
+                    message.channel,
+                    "Permission Denied",
+                    "Only the **Server Owner**, **Server Administrators**, or **Management Roles** can toggle Mod roles.",
+                    footer="Dhwani • Role Manager",
+                )
+                return
+
+            target_member = await self._resolve_target_member(
+                guild, message, parts[1:]
+            )
+            if target_member is None:
+                await send_error(
+                    message.channel,
+                    "Missing Member",
+                    f"Mention a valid member: `{matched_prefix}{mod_entry.bind_name} @user`",
+                    footer="Dhwani • Role Manager",
+                )
+                return
+
+            await self._toggle_role_via_bind(
+                message,
+                guild,
+                invoker,
+                target_member,
+                mod_entry.role_id,
+                mod_entry.bind_name,
+                f"{matched_prefix}{mod_entry.bind_name}",
+            )
+            return
+
+        # 2. Check Binded perk role bind name (Management+ OR mapped Mod role).
+        binded_entry = await self.bot.db.get_binded_role_by_name(guild.id, alias)
+        if binded_entry is None:
+            return
+
+        if not is_mgmt:
+            held_mod_ids = await get_member_mod_role_ids(self.bot, guild, invoker)
+            allowed_binded = await self.bot.db.get_mod_allowed_binded_roles(
+                guild.id, held_mod_ids
+            )
+            if not any(b.role_id == binded_entry.role_id for b in allowed_binded):
+                await send_error(
+                    message.channel,
+                    "Permission Denied",
+                    f"You are not authorized to assign `{binded_entry.bind_name}`.",
+                    footer="Dhwani • Role Manager",
+                )
+                return
+
+        target_member = await self._resolve_target_member(guild, message, parts[1:])
+        if target_member is None:
+            await send_error(
+                message.channel,
+                "Missing Member",
+                f"Mention a valid member: `{matched_prefix}{binded_entry.bind_name} @user`",
+                footer="Dhwani • Role Manager",
+            )
+            return
+
+        await self._toggle_role_via_bind(
+            message,
+            guild,
+            invoker,
+            target_member,
+            binded_entry.role_id,
+            binded_entry.bind_name,
+            f"{matched_prefix}{binded_entry.bind_name}",
+        )
+
+    # ------------------------------------------------------------------
+    # Interactive Dropdown Commands (?role add @user & ?role remove @user)
     # ------------------------------------------------------------------
 
     @commands.hybrid_group(
         name="role",
-        description="Tiered role management and interactive role menu.",
-        fallback="menu",
+        description="Assign or remove roles using an interactive dropdown menu.",
     )
     @commands.guild_only()
-    @app_commands.describe(member="Member to open the interactive role dropdown for.")
-    async def role_group(
+    async def role_group(self, ctx: commands.Context[DhwaniBot]) -> None:
+        if ctx.invoked_subcommand is not None or ctx.guild is None:
+            return
+        prefixes = await self.bot.db.get_prefixes_ordered(ctx.guild.id)
+        p = prefixes[0]
+        await send_info(
+            ctx,
+            "Role Assignment Commands",
+            (
+                f"`{p}role add @user` — Open a dropdown of roles you can add to `@user`\n"
+                f"`{p}role remove @user` — Open a dropdown of roles you can remove from `@user`\n"
+                f"`{p}<bind_name> @user` — Instantly toggle a bound role on `@user`"
+            ),
+            footer="Dhwani • Role Manager",
+        )
+
+    @role_group.command(
+        name="add",
+        description="Open a multi-select menu to add authorized roles to a member.",
+    )
+    @app_commands.describe(member="The member to add roles to.")
+    async def role_add(
+        self, ctx: commands.Context[DhwaniBot], member: discord.Member
+    ) -> None:
+        await self._open_role_menu(ctx, member, mode="add")
+
+    @role_group.command(
+        name="remove",
+        description="Open a multi-select menu to remove authorized roles from a member.",
+    )
+    @app_commands.describe(member="The member to remove roles from.")
+    async def role_remove(
+        self, ctx: commands.Context[DhwaniBot], member: discord.Member
+    ) -> None:
+        await self._open_role_menu(ctx, member, mode="remove")
+
+    async def _open_role_menu(
         self,
         ctx: commands.Context[DhwaniBot],
-        member: discord.Member | None = None,
+        member: discord.Member,
+        *,
+        mode: Literal["add", "remove"],
     ) -> None:
-        """Open the interactive role dropdown for @member, or show ?role help."""
-        if ctx.guild is None or not isinstance(ctx.author, discord.Member):
+        guild = ctx.guild
+        if guild is None or not isinstance(ctx.author, discord.Member):
             return
 
-        if member is None:
-            prefixes = await self.bot.db.get_prefixes_ordered(ctx.guild.id)
-            p = prefixes[0]
-            await send_info(
-                ctx,
-                "Role Commands",
-                (
-                    f"`{p}role @user` — Open interactive multi-select role menu\n"
-                    f"`{p}role add <name> @user` • `{p}role remove <name> @user`\n"
-                    f"`{p}role list [@staff_role]`\n"
-                    f"`{p}role set <name> @role [@staff_role]` • `{p}role delete <name>`\n"
-                    f"`{p}role staff @role` • `{p}role management @role` • `{p}role bot-admin @user`"
-                ),
-                footer="Dhwani • Role Manager",
-            )
-            return
-
-        if not await is_staff_member(self.bot, ctx.guild, ctx.author):
+        manageable = await self._collect_manageable_roles(guild, ctx.author)
+        if not manageable:
             await send_error(
                 ctx,
                 "Permission Denied",
-                "You need a configured **Staff Role**, **Management Role**, **Bot Admin**, or **Server Owner** status.",
-                footer="Dhwani • Role Manager",
-            )
-            return
-
-        assignable = await self._collect_assignable_roles(ctx.guild, ctx.author)
-        if not assignable:
-            await send_error(
-                ctx,
-                "No Assignable Roles",
-                "There are no assignable roles configured for your tier (or Dhwani's role is below them). Use `role set` first.",
+                "You do not have permission to manage any roles (or none are configured for your tier).",
                 footer="Dhwani • Role Manager",
             )
             return
 
         member_role_ids = {r.id for r in member.roles}
-        initial_assigned = {r.id for _, r in assignable if r.id in member_role_ids}
-        view = RoleMenuView(
+        if mode == "add":
+            candidates = [
+                (label, role)
+                for label, role in manageable
+                if role.id not in member_role_ids
+            ]
+            empty_msg = f"{member.mention} already has every role you are authorized to assign."
+            title = f"Add Roles — {member.display_name}"
+            desc = f"Select role(s) to **add** to {member.mention}, then click **Submit**."
+        else:
+            candidates = [
+                (label, role)
+                for label, role in manageable
+                if role.id in member_role_ids
+            ]
+            empty_msg = f"{member.mention} does not hold any roles you are authorized to remove."
+            title = f"Remove Roles — {member.display_name}"
+            desc = f"Select role(s) to **remove** from {member.mention}, then click **Submit**."
+
+        if not candidates:
+            await send_info(ctx, "No Roles Available", empty_msg, footer="Dhwani • Role Manager")
+            return
+
+        view = RoleActionView(
             bot=self.bot,
-            guild_id=ctx.guild.id,
+            guild_id=guild.id,
             invoker_id=ctx.author.id,
             target_member_id=member.id,
-            assignable_roles=assignable,
-            initial_assigned_ids=initial_assigned,
+            mode=mode,
+            candidates=candidates,
         )
-
-        current_text = (
-            ", ".join(r.mention for _, r in assignable if r.id in initial_assigned)
-            or "None"
-        )
-        await ctx.send(
+        sent = await ctx.send(
             embed=info_embed(
-                f"Manage Roles — {member.display_name}",
-                (
-                    f"Select roles below for {member.mention} and click **Submit**.\n"
-                    f"**Currently held:** {current_text}"
-                ),
+                title,
+                desc,
                 footer=f"Dhwani • Requested by {ctx.author.display_name}",
             ),
             view=view,
         )
-
-    @role_group.command(
-        name="bot-admin",
-        description="Toggle Bot Admin status for a user (Owner only).",
-    )
-    @app_commands.describe(user="User to toggle as a Dhwani Bot Admin.")
-    async def role_bot_admin(
-        self, ctx: commands.Context[DhwaniBot], user: discord.Member
-    ) -> None:
-        if ctx.guild is None:
-            return
-        if not await is_server_or_bot_owner(self.bot, ctx.guild, ctx.author):
-            await send_error(
-                ctx,
-                "Owner Only",
-                "Only the **Server Owner** (or **Bot Owner**) can assign Bot Admins.",
-                footer="Dhwani • Role Manager",
-            )
-            return
-        if user.bot:
-            await send_error(
-                ctx,
-                "Invalid User",
-                "Bots cannot be added as Bot Admins.",
-                footer="Dhwani • Role Manager",
-            )
-            return
-
-        added = await self.bot.db.toggle_bot_admin(ctx.guild.id, user.id)
-        if added:
-            await send_success(
-                ctx,
-                "Bot Admin Added",
-                f"{user.mention} now has **Bot Admin** access in **{ctx.guild.name}**.",
-                footer="Dhwani • Role Manager",
-            )
-        else:
-            await send_neutral(
-                ctx,
-                "Bot Admin Removed",
-                f"Revoked **Bot Admin** access from {user.mention}.",
-                footer="Dhwani • Role Manager",
-            )
-
-    @role_group.command(
-        name="management",
-        description="Toggle a role as a Management role (Owner only).",
-    )
-    @app_commands.describe(role="Role to toggle as Management.")
-    async def role_management(
-        self, ctx: commands.Context[DhwaniBot], role: discord.Role
-    ) -> None:
-        if ctx.guild is None:
-            return
-        if not await is_server_or_bot_owner(self.bot, ctx.guild, ctx.author):
-            await send_error(
-                ctx,
-                "Owner Only",
-                "Only the **Server Owner** (or **Bot Owner**) can assign Management roles.",
-                footer="Dhwani • Role Manager",
-            )
-            return
-        if role.is_default():
-            await send_error(
-                ctx,
-                "Invalid Role",
-                "`@everyone` cannot be configured as a Management role.",
-                footer="Dhwani • Role Manager",
-            )
-            return
-
-        added = await self.bot.db.toggle_management_role(ctx.guild.id, role.id)
-        if added:
-            await send_success(
-                ctx,
-                "Management Role Added",
-                f"{role.mention} can now manage Staff roles and all perk roles in **{ctx.guild.name}**.",
-                footer="Dhwani • Role Manager",
-            )
-        else:
-            await send_neutral(
-                ctx,
-                "Management Role Removed",
-                f"Removed {role.mention} from Management roles.",
-                footer="Dhwani • Role Manager",
-            )
-
-    @role_group.command(
-        name="staff",
-        description="Toggle a role as a Staff role (Owner / Management).",
-    )
-    @app_commands.describe(role="Role to toggle as Staff.")
-    async def role_staff(
-        self, ctx: commands.Context[DhwaniBot], role: discord.Role
-    ) -> None:
-        if ctx.guild is None or not isinstance(ctx.author, discord.Member):
-            return
-        if not await is_management_member(self.bot, ctx.guild, ctx.author):
-            await send_error(
-                ctx,
-                "Permission Denied",
-                "Only the **Server Owner**, **Bot Admins**, or **Management Roles** can manage Staff roles.",
-                footer="Dhwani • Role Manager",
-            )
-            return
-        if role.is_default():
-            await send_error(
-                ctx,
-                "Invalid Role",
-                "`@everyone` cannot be configured as a Staff role.",
-                footer="Dhwani • Role Manager",
-            )
-            return
-
-        added = await self.bot.db.toggle_staff_role(ctx.guild.id, role.id)
-        if added:
-            await send_success(
-                ctx,
-                "Staff Role Added",
-                f"{role.mention} is now an authorized **Staff** role in **{ctx.guild.name}**.",
-                footer="Dhwani • Role Manager",
-            )
-        else:
-            await send_neutral(
-                ctx,
-                "Staff Role Removed",
-                f"Removed {role.mention} from Staff roles.",
-                footer="Dhwani • Role Manager",
-            )
-
-    @role_group.command(
-        name="set",
-        description="Bind an assignable role to a short name (optionally scoped to a staff role).",
-    )
-    @app_commands.describe(
-        name="Short alias name (e.g. media, gif, react, spam-wl).",
-        role="The Discord role to bind.",
-        staff_role="Optional specific Staff role allowed to assign this (defaults to all Staff).",
-    )
-    async def role_set(
-        self,
-        ctx: commands.Context[DhwaniBot],
-        name: str,
-        role: discord.Role,
-        staff_role: discord.Role | None = None,
-    ) -> None:
-        if ctx.guild is None or not isinstance(ctx.author, discord.Member):
-            return
-        if not await is_management_member(self.bot, ctx.guild, ctx.author):
-            await send_error(
-                ctx,
-                "Permission Denied",
-                "Only **Management**, **Bot Admins**, or the **Server Owner** can bind roles.",
-                footer="Dhwani • Role Manager",
-            )
-            return
-
-        clean_name = name.strip().lower()
-        if not clean_name or len(clean_name) > 40 or any(ch.isspace() for ch in clean_name):
-            await send_error(
-                ctx,
-                "Invalid Alias",
-                "Role alias must be 1–40 characters with no spaces (e.g. `media`, `spam-wl`).",
-                footer="Dhwani • Role Manager",
-            )
-            return
-
-        safe, reason = check_perk_role_safety(ctx.guild, role)
-        if not safe:
-            await send_error(
-                ctx,
-                "This role can't be added.",
-                reason or "This role can't be added.",
-                footer="Dhwani • Role Manager",
-            )
-            return
-
-        if staff_role is not None and staff_role.is_default():
-            await send_error(
-                ctx,
-                "Invalid Staff Scope",
-                "`@everyone` cannot be used as a staff scope.",
-                footer="Dhwani • Role Manager",
-            )
-            return
-
-        staff_scope_id = staff_role.id if staff_role else None
-        created = await self.bot.db.upsert_perk_role(
-            ctx.guild.id, clean_name, role.id, staff_scope_id
-        )
-        verb = "Bound" if created else "Updated"
-        scope_label = staff_role.mention if staff_role else "All Staff roles"
-        await send_success(
-            ctx,
-            f"Role {verb}",
-            f"{verb} `{clean_name}` -> {role.mention}\n**Allowed Staff Scope:** {scope_label}",
-            footer="Dhwani • Role Manager",
-        )
-
-    @role_group.command(
-        name="delete",
-        description="Unbind a previously configured role alias.",
-    )
-    @app_commands.describe(name="The bound role alias to remove.")
-    @app_commands.autocomplete(name=_role_name_autocomplete)
-    async def role_delete(
-        self, ctx: commands.Context[DhwaniBot], name: str
-    ) -> None:
-        if ctx.guild is None or not isinstance(ctx.author, discord.Member):
-            return
-        if not await is_management_member(self.bot, ctx.guild, ctx.author):
-            await send_error(
-                ctx,
-                "Permission Denied",
-                "Only **Management**, **Bot Admins**, or the **Server Owner** can delete role bindings.",
-                footer="Dhwani • Role Manager",
-            )
-            return
-
-        removed = await self.bot.db.remove_perk_role(ctx.guild.id, name.strip().lower())
-        if removed:
-            await send_success(
-                ctx,
-                "Binding Removed",
-                f"Removed bound role alias `{name.strip().lower()}`.",
-                footer="Dhwani • Role Manager",
-            )
-        else:
-            await send_error(
-                ctx,
-                "Not Found",
-                f"No bound role named `{name.strip().lower()}` exists.",
-                footer="Dhwani • Role Manager",
-            )
-
-    @role_group.command(
-        name="add",
-        description="Assign a bound role to a member.",
-    )
-    @app_commands.describe(
-        name="Bound role alias (or Staff role name for Management).",
-        member="Member to receive the role.",
-    )
-    @app_commands.autocomplete(name=_role_name_autocomplete)
-    async def role_add(
-        self,
-        ctx: commands.Context[DhwaniBot],
-        name: str,
-        member: discord.Member,
-    ) -> None:
-        await self._modify_bound_or_staff_role(ctx, name, member, "add")
-
-    @role_group.command(
-        name="remove",
-        description="Remove a bound role from a member.",
-    )
-    @app_commands.describe(
-        name="Bound role alias (or Staff role name for Management).",
-        member="Member to remove the role from.",
-    )
-    @app_commands.autocomplete(name=_role_name_autocomplete)
-    async def role_remove(
-        self,
-        ctx: commands.Context[DhwaniBot],
-        name: str,
-        member: discord.Member,
-    ) -> None:
-        await self._modify_bound_or_staff_role(ctx, name, member, "remove")
-
-    @role_group.command(
-        name="list",
-        description="List bound roles that a specific staff role (or all staff) can assign.",
-    )
-    @app_commands.describe(
-        staff_role="Optional staff role to filter assignable roles by."
-    )
-    async def role_list(
-        self,
-        ctx: commands.Context[DhwaniBot],
-        staff_role: discord.Role | None = None,
-    ) -> None:
-        if ctx.guild is None:
-            return
-        entries = await self.bot.db.get_perk_roles_detailed(
-            ctx.guild.id, staff_role_id=staff_role.id if staff_role else None
-        )
-        if not entries:
-            scope = f" for {staff_role.mention}" if staff_role else ""
-            await send_info(
-                ctx,
-                "Bound Roles",
-                f"No assignable roles are configured{scope} yet. Use `role set <name> @role`.",
-                footer="Dhwani • Role Manager",
-            )
-            return
-
-        lines: list[str] = []
-        for entry in entries:
-            role = ctx.guild.get_role(entry.role_id)
-            role_disp = role.mention if role else f"`Deleted ({entry.role_id})`"
-            if entry.staff_role_id:
-                sr = ctx.guild.get_role(entry.staff_role_id)
-                scope_disp = sr.mention if sr else f"`Staff {entry.staff_role_id}`"
-            else:
-                scope_disp = "All Staff"
-            lines.append(f"• `{entry.alias_name}` -> {role_disp} *({scope_disp})*")
-
-        title = (
-            f"Assignable Roles ({staff_role.name})"
-            if staff_role
-            else f"Assignable Roles — {ctx.guild.name}"
-        )
-        await send_info(
-            ctx,
-            title,
-            "\n".join(lines),
-            footer=f"Dhwani • {len(entries)} role(s) bound",
-        )
+        view.message = sent
 
 
 async def setup(bot: DhwaniBot) -> None:
-    """Register the RolesCog with the bot."""
+    """Register RolesCog with the bot."""
     await bot.add_cog(RolesCog(bot))

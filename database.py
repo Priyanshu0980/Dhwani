@@ -30,12 +30,11 @@ class GuildBranding:
 
 
 @dataclass(frozen=True, slots=True)
-class PerkRoleEntry:
-    """Represents a bound assignable role and its optional staff-role scope."""
+class BoundRoleEntry:
+    """Represents a Mod role or Binded role with its lowercase alias."""
 
-    alias_name: str
     role_id: int
-    staff_role_id: int | None = None
+    bind_name: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,17 +63,18 @@ class GuildSettings:
 
     guild_id: int
     prefixes: list[str] = field(default_factory=lambda: [DEFAULT_PREFIX])
-    management_roles: list[int] = field(default_factory=list)
-    staff_roles: list[int] = field(default_factory=list)
-    perk_roles: list[PerkRoleEntry] = field(default_factory=list)
-    chat_channels: list[int] = field(default_factory=list)
     bot_admins: list[int] = field(default_factory=list)
+    management_roles: list[int] = field(default_factory=list)
+    mod_roles: list[BoundRoleEntry] = field(default_factory=list)
+    binded_roles: list[BoundRoleEntry] = field(default_factory=list)
+    chat_channels: list[int] = field(default_factory=list)
     always_on_247: bool = False
     proactive_enabled: bool = False
+    role_log_channel_id: int | None = None
 
 
 class Database:
-    """Manages guild-isolated settings, AFK state, and memories in async SQLite."""
+    """Manages guild-isolated settings, roles, AFK state, and memories in async SQLite."""
 
     def __init__(self, db_path: str | Path | None = None) -> None:
         raw = db_path or os.getenv("DB_PATH", "").strip() or DEFAULT_DB_PATH
@@ -119,36 +119,50 @@ class Database:
                 PRIMARY KEY (guild_id, prefix)
             );
 
+            CREATE TABLE IF NOT EXISTS bot_admins (
+                guild_id INTEGER NOT NULL,
+                user_id  INTEGER NOT NULL,
+                PRIMARY KEY (guild_id, user_id)
+            );
+
             CREATE TABLE IF NOT EXISTS management_roles (
                 guild_id INTEGER NOT NULL,
                 role_id  INTEGER NOT NULL,
                 PRIMARY KEY (guild_id, role_id)
             );
 
-            CREATE TABLE IF NOT EXISTS staff_roles (
-                guild_id INTEGER NOT NULL,
-                role_id  INTEGER NOT NULL,
-                PRIMARY KEY (guild_id, role_id)
+            CREATE TABLE IF NOT EXISTS mod_roles (
+                guild_id  INTEGER NOT NULL,
+                role_id   INTEGER NOT NULL,
+                bind_name TEXT NOT NULL COLLATE NOCASE,
+                PRIMARY KEY (guild_id, role_id),
+                UNIQUE (guild_id, bind_name)
             );
 
-            CREATE TABLE IF NOT EXISTS perk_roles (
-                guild_id      INTEGER NOT NULL,
-                alias_name    TEXT NOT NULL COLLATE NOCASE,
-                role_id       INTEGER NOT NULL,
-                staff_role_id INTEGER DEFAULT NULL,
-                PRIMARY KEY (guild_id, alias_name)
+            CREATE TABLE IF NOT EXISTS binded_roles (
+                guild_id  INTEGER NOT NULL,
+                role_id   INTEGER NOT NULL,
+                bind_name TEXT NOT NULL COLLATE NOCASE,
+                PRIMARY KEY (guild_id, role_id),
+                UNIQUE (guild_id, bind_name)
+            );
+
+            CREATE TABLE IF NOT EXISTS mod_role_permissions (
+                guild_id       INTEGER NOT NULL,
+                mod_role_id    INTEGER NOT NULL,
+                binded_role_id INTEGER NOT NULL,
+                PRIMARY KEY (guild_id, mod_role_id, binded_role_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS guild_settings (
+                guild_id            INTEGER PRIMARY KEY,
+                role_log_channel_id INTEGER DEFAULT NULL
             );
 
             CREATE TABLE IF NOT EXISTS chat_channels (
                 guild_id   INTEGER NOT NULL,
                 channel_id INTEGER NOT NULL,
                 PRIMARY KEY (guild_id, channel_id)
-            );
-
-            CREATE TABLE IF NOT EXISTS bot_admins (
-                guild_id INTEGER NOT NULL,
-                user_id  INTEGER NOT NULL,
-                PRIMARY KEY (guild_id, user_id)
             );
 
             CREATE TABLE IF NOT EXISTS music_settings (
@@ -200,7 +214,7 @@ class Database:
         await self.conn.commit()
 
     async def _run_migrations(self) -> None:
-        """Apply non-destructive schema migrations for existing databases."""
+        """Apply non-destructive migrations for existing databases."""
         async with self.conn.execute("PRAGMA table_info(bot_admins)") as cursor:
             bot_admin_cols = {row[1] for row in await cursor.fetchall()}
         if "target_type" in bot_admin_cols:
@@ -219,13 +233,21 @@ class Database:
                 """
             )
 
-        async with self.conn.execute("PRAGMA table_info(perk_roles)") as cursor:
-            perk_cols = {row[1] for row in await cursor.fetchall()}
-        if "staff_role_id" not in perk_cols:
-            logger.info("Adding staff_role_id column to perk_roles table.")
-            await self.conn.execute(
-                "ALTER TABLE perk_roles ADD COLUMN staff_role_id INTEGER DEFAULT NULL"
-            )
+        # Migrate legacy perk_roles into binded_roles if present and binded_roles is empty.
+        async with self.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='perk_roles'"
+        ) as cursor:
+            has_legacy_perks = (await cursor.fetchone()) is not None
+        if has_legacy_perks:
+            async with self.conn.execute("SELECT COUNT(*) FROM binded_roles") as cursor:
+                binded_count = int((await cursor.fetchone())[0])  # type: ignore[index]
+            if binded_count == 0:
+                await self.conn.execute(
+                    """
+                    INSERT OR IGNORE INTO binded_roles (guild_id, role_id, bind_name)
+                    SELECT guild_id, role_id, LOWER(alias_name) FROM perk_roles
+                    """
+                )
 
         await self.conn.commit()
 
@@ -266,7 +288,6 @@ class Database:
         return sorted_longest
 
     async def add_prefix(self, guild_id: int, new_prefix: str) -> tuple[bool, str]:
-        """Add a custom prefix (up to 2 custom prefixes alongside '?')."""
         ordered = await self.get_prefixes_ordered(guild_id)
         if new_prefix == DEFAULT_PREFIX or new_prefix in ordered:
             return False, f"Prefix `{new_prefix}` is already active for this server."
@@ -288,7 +309,6 @@ class Database:
     async def set_custom_prefix(
         self, guild_id: int, new_prefix: str
     ) -> tuple[bool, str]:
-        """Replace all custom prefixes with <new_prefix> while keeping '?' active."""
         await self._ensure_default_prefix(guild_id)
         await self.conn.execute(
             "DELETE FROM prefixes WHERE guild_id = ? AND prefix != ?",
@@ -308,7 +328,6 @@ class Database:
         return True, msg
 
     async def remove_prefix(self, guild_id: int, target_prefix: str) -> tuple[bool, str]:
-        """Remove a custom prefix; never allow removing default '?'."""
         if target_prefix == DEFAULT_PREFIX:
             return False, 'The default "?" prefix cannot be removed.'
 
@@ -323,221 +342,6 @@ class Database:
         await self.conn.commit()
         self._prefix_cache.pop(guild_id, None)
         return True, f"Removed custom prefix `{target_prefix}`."
-
-    # ------------------------------------------------------------------
-    # Management & Staff Roles
-    # ------------------------------------------------------------------
-
-    async def toggle_management_role(self, guild_id: int, role_id: int) -> bool:
-        """Toggle a Management role for the guild. Returns True if added."""
-        async with self.conn.execute(
-            "SELECT 1 FROM management_roles WHERE guild_id = ? AND role_id = ? LIMIT 1",
-            (guild_id, role_id),
-        ) as cursor:
-            exists = await cursor.fetchone()
-
-        if exists is not None:
-            await self.conn.execute(
-                "DELETE FROM management_roles WHERE guild_id = ? AND role_id = ?",
-                (guild_id, role_id),
-            )
-            await self.conn.commit()
-            return False
-
-        await self.conn.execute(
-            "INSERT INTO management_roles (guild_id, role_id) VALUES (?, ?)",
-            (guild_id, role_id),
-        )
-        await self.conn.commit()
-        return True
-
-    async def get_management_roles(self, guild_id: int) -> list[int]:
-        async with self.conn.execute(
-            "SELECT role_id FROM management_roles WHERE guild_id = ? ORDER BY role_id",
-            (guild_id,),
-        ) as cursor:
-            rows = await cursor.fetchall()
-        return [int(row[0]) for row in rows]
-
-    async def toggle_staff_role(self, guild_id: int, role_id: int) -> bool:
-        """Toggle a staff role for the guild. Returns True if added, False if removed."""
-        async with self.conn.execute(
-            "SELECT 1 FROM staff_roles WHERE guild_id = ? AND role_id = ? LIMIT 1",
-            (guild_id, role_id),
-        ) as cursor:
-            exists = await cursor.fetchone()
-
-        if exists is not None:
-            await self.conn.execute(
-                "DELETE FROM staff_roles WHERE guild_id = ? AND role_id = ?",
-                (guild_id, role_id),
-            )
-            await self.conn.commit()
-            return False
-
-        await self.conn.execute(
-            "INSERT INTO staff_roles (guild_id, role_id) VALUES (?, ?)",
-            (guild_id, role_id),
-        )
-        await self.conn.commit()
-        return True
-
-    async def get_staff_roles(self, guild_id: int) -> list[int]:
-        async with self.conn.execute(
-            "SELECT role_id FROM staff_roles WHERE guild_id = ? ORDER BY role_id",
-            (guild_id,),
-        ) as cursor:
-            rows = await cursor.fetchall()
-        return [int(row[0]) for row in rows]
-
-    # ------------------------------------------------------------------
-    # Bound Assignable Perk Roles (optionally scoped to a staff role)
-    # ------------------------------------------------------------------
-
-    async def upsert_perk_role(
-        self,
-        guild_id: int,
-        alias_name: str,
-        role_id: int,
-        staff_role_id: int | None = None,
-    ) -> bool:
-        """Insert or update a perk role alias. Returns True if newly created."""
-        existing = await self.get_perk_role_entry(guild_id, alias_name)
-        if existing is None:
-            await self.conn.execute(
-                """
-                INSERT INTO perk_roles (guild_id, alias_name, role_id, staff_role_id)
-                VALUES (?, ?, ?, ?)
-                """,
-                (guild_id, alias_name, role_id, staff_role_id),
-            )
-            await self.conn.commit()
-            return True
-
-        await self.conn.execute(
-            """
-            UPDATE perk_roles
-            SET alias_name = ?, role_id = ?, staff_role_id = ?
-            WHERE guild_id = ? AND alias_name = ?
-            """,
-            (alias_name, role_id, staff_role_id, guild_id, alias_name),
-        )
-        await self.conn.commit()
-        return False
-
-    async def remove_perk_role(self, guild_id: int, alias_name: str) -> bool:
-        cursor = await self.conn.execute(
-            "DELETE FROM perk_roles WHERE guild_id = ? AND alias_name = ?",
-            (guild_id, alias_name),
-        )
-        await self.conn.commit()
-        return cursor.rowcount > 0
-
-    async def get_perk_role_entry(
-        self, guild_id: int, alias_name: str
-    ) -> PerkRoleEntry | None:
-        async with self.conn.execute(
-            """
-            SELECT alias_name, role_id, staff_role_id
-            FROM perk_roles
-            WHERE guild_id = ? AND alias_name = ?
-            """,
-            (guild_id, alias_name),
-        ) as cursor:
-            row = await cursor.fetchone()
-        if row is None:
-            return None
-        return PerkRoleEntry(
-            alias_name=str(row[0]),
-            role_id=int(row[1]),
-            staff_role_id=int(row[2]) if row[2] is not None else None,
-        )
-
-    async def get_perk_role(
-        self, guild_id: int, alias_name: str
-    ) -> tuple[str, int] | None:
-        entry = await self.get_perk_role_entry(guild_id, alias_name)
-        if entry is None:
-            return None
-        return entry.alias_name, entry.role_id
-
-    async def get_perk_roles_detailed(
-        self, guild_id: int, staff_role_id: int | None = None
-    ) -> list[PerkRoleEntry]:
-        if staff_role_id is None:
-            query = """
-                SELECT alias_name, role_id, staff_role_id
-                FROM perk_roles
-                WHERE guild_id = ?
-                ORDER BY alias_name COLLATE NOCASE
-            """
-            params: tuple[int, ...] = (guild_id,)
-        else:
-            query = """
-                SELECT alias_name, role_id, staff_role_id
-                FROM perk_roles
-                WHERE guild_id = ? AND (staff_role_id IS NULL OR staff_role_id = ?)
-                ORDER BY alias_name COLLATE NOCASE
-            """
-            params = (guild_id, staff_role_id)
-
-        async with self.conn.execute(query, params) as cursor:
-            rows = await cursor.fetchall()
-        return [
-            PerkRoleEntry(
-                alias_name=str(row[0]),
-                role_id=int(row[1]),
-                staff_role_id=int(row[2]) if row[2] is not None else None,
-            )
-            for row in rows
-        ]
-
-    async def get_perk_roles(self, guild_id: int) -> dict[str, int]:
-        entries = await self.get_perk_roles_detailed(guild_id)
-        return {e.alias_name: e.role_id for e in entries}
-
-    # ------------------------------------------------------------------
-    # Activated AI Chat Channels
-    # ------------------------------------------------------------------
-
-    async def add_chat_channel(self, guild_id: int, channel_id: int) -> bool:
-        cursor = await self.conn.execute(
-            "INSERT OR IGNORE INTO chat_channels (guild_id, channel_id) VALUES (?, ?)",
-            (guild_id, channel_id),
-        )
-        await self.conn.commit()
-        return cursor.rowcount > 0
-
-    async def remove_chat_channel(self, guild_id: int, channel_id: int) -> bool:
-        cursor = await self.conn.execute(
-            "DELETE FROM chat_channels WHERE guild_id = ? AND channel_id = ?",
-            (guild_id, channel_id),
-        )
-        await self.conn.commit()
-        return cursor.rowcount > 0
-
-    async def get_chat_channels(self, guild_id: int) -> list[int]:
-        async with self.conn.execute(
-            "SELECT channel_id FROM chat_channels WHERE guild_id = ? ORDER BY channel_id",
-            (guild_id,),
-        ) as cursor:
-            rows = await cursor.fetchall()
-        return [int(row[0]) for row in rows]
-
-    async def get_all_chat_channels(self) -> list[tuple[int, int]]:
-        async with self.conn.execute(
-            "SELECT guild_id, channel_id FROM chat_channels"
-        ) as cursor:
-            rows = await cursor.fetchall()
-        return [(int(r[0]), int(r[1])) for r in rows]
-
-    async def is_chat_channel(self, guild_id: int, channel_id: int) -> bool:
-        async with self.conn.execute(
-            "SELECT 1 FROM chat_channels WHERE guild_id = ? AND channel_id = ? LIMIT 1",
-            (guild_id, channel_id),
-        ) as cursor:
-            row = await cursor.fetchone()
-        return row is not None
 
     # ------------------------------------------------------------------
     # Bot Admins (User IDs per guild)
@@ -579,6 +383,324 @@ class Database:
         async with self.conn.execute(
             "SELECT 1 FROM bot_admins WHERE guild_id = ? AND user_id = ? LIMIT 1",
             (guild_id, user_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return row is not None
+
+    # ------------------------------------------------------------------
+    # Management Roles
+    # ------------------------------------------------------------------
+
+    async def add_management_role(self, guild_id: int, role_id: int) -> bool:
+        cursor = await self.conn.execute(
+            "INSERT OR IGNORE INTO management_roles (guild_id, role_id) VALUES (?, ?)",
+            (guild_id, role_id),
+        )
+        await self.conn.commit()
+        return cursor.rowcount > 0
+
+    async def remove_management_role(self, guild_id: int, role_id: int) -> bool:
+        cursor = await self.conn.execute(
+            "DELETE FROM management_roles WHERE guild_id = ? AND role_id = ?",
+            (guild_id, role_id),
+        )
+        await self.conn.commit()
+        return cursor.rowcount > 0
+
+    async def get_management_roles(self, guild_id: int) -> list[int]:
+        async with self.conn.execute(
+            "SELECT role_id FROM management_roles WHERE guild_id = ? ORDER BY role_id",
+            (guild_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [int(row[0]) for row in rows]
+
+    async def is_management_role(self, guild_id: int, role_id: int) -> bool:
+        async with self.conn.execute(
+            "SELECT 1 FROM management_roles WHERE guild_id = ? AND role_id = ? LIMIT 1",
+            (guild_id, role_id),
+        ) as cursor:
+            return (await cursor.fetchone()) is not None
+
+    # ------------------------------------------------------------------
+    # Mod Roles, Binded Roles & Permissions Mapping
+    # ------------------------------------------------------------------
+
+    async def bind_name_owner(
+        self, guild_id: int, bind_name: str
+    ) -> tuple[str, int] | None:
+        """Check if bind_name is used in mod_roles or binded_roles for this guild."""
+        clean = bind_name.strip().lower()
+        async with self.conn.execute(
+            "SELECT role_id FROM mod_roles WHERE guild_id = ? AND bind_name = ? LIMIT 1",
+            (guild_id, clean),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is not None:
+            return "mod", int(row[0])
+
+        async with self.conn.execute(
+            "SELECT role_id FROM binded_roles WHERE guild_id = ? AND bind_name = ? LIMIT 1",
+            (guild_id, clean),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is not None:
+            return "binded", int(row[0])
+        return None
+
+    async def upsert_mod_role(
+        self, guild_id: int, role_id: int, bind_name: str
+    ) -> bool:
+        """Register or update a Mod role and its lowercase bind_name. Returns True if newly created."""
+        clean = bind_name.strip().lower()
+        existing = await self.get_mod_role_by_id(guild_id, role_id)
+        if existing is None:
+            await self.conn.execute(
+                "INSERT INTO mod_roles (guild_id, role_id, bind_name) VALUES (?, ?, ?)",
+                (guild_id, role_id, clean),
+            )
+            await self.conn.commit()
+            return True
+
+        await self.conn.execute(
+            "UPDATE mod_roles SET bind_name = ? WHERE guild_id = ? AND role_id = ?",
+            (clean, guild_id, role_id),
+        )
+        await self.conn.commit()
+        return False
+
+    async def delete_mod_role(self, guild_id: int, role_id: int) -> bool:
+        cursor = await self.conn.execute(
+            "DELETE FROM mod_roles WHERE guild_id = ? AND role_id = ?",
+            (guild_id, role_id),
+        )
+        await self.conn.execute(
+            "DELETE FROM mod_role_permissions WHERE guild_id = ? AND mod_role_id = ?",
+            (guild_id, role_id),
+        )
+        await self.conn.commit()
+        return cursor.rowcount > 0
+
+    async def get_mod_roles(self, guild_id: int) -> list[BoundRoleEntry]:
+        async with self.conn.execute(
+            """
+            SELECT role_id, bind_name
+            FROM mod_roles
+            WHERE guild_id = ?
+            ORDER BY bind_name COLLATE NOCASE
+            """,
+            (guild_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [BoundRoleEntry(role_id=int(r[0]), bind_name=str(r[1])) for r in rows]
+
+    async def get_mod_role_by_id(
+        self, guild_id: int, role_id: int
+    ) -> BoundRoleEntry | None:
+        async with self.conn.execute(
+            "SELECT role_id, bind_name FROM mod_roles WHERE guild_id = ? AND role_id = ? LIMIT 1",
+            (guild_id, role_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        return BoundRoleEntry(role_id=int(row[0]), bind_name=str(row[1]))
+
+    async def get_mod_role_by_name(
+        self, guild_id: int, bind_name: str
+    ) -> BoundRoleEntry | None:
+        clean = bind_name.strip().lower()
+        async with self.conn.execute(
+            "SELECT role_id, bind_name FROM mod_roles WHERE guild_id = ? AND bind_name = ? LIMIT 1",
+            (guild_id, clean),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        return BoundRoleEntry(role_id=int(row[0]), bind_name=str(row[1]))
+
+    async def upsert_binded_role(
+        self, guild_id: int, role_id: int, bind_name: str
+    ) -> bool:
+        """Bind or update an assignable role's bind_name. Returns True if newly created."""
+        clean = bind_name.strip().lower()
+        existing = await self.get_binded_role_by_id(guild_id, role_id)
+        if existing is None:
+            await self.conn.execute(
+                "INSERT INTO binded_roles (guild_id, role_id, bind_name) VALUES (?, ?, ?)",
+                (guild_id, role_id, clean),
+            )
+            await self.conn.commit()
+            return True
+
+        await self.conn.execute(
+            "UPDATE binded_roles SET bind_name = ? WHERE guild_id = ? AND role_id = ?",
+            (clean, guild_id, role_id),
+        )
+        await self.conn.commit()
+        return False
+
+    async def delete_binded_role(self, guild_id: int, role_id: int) -> bool:
+        cursor = await self.conn.execute(
+            "DELETE FROM binded_roles WHERE guild_id = ? AND role_id = ?",
+            (guild_id, role_id),
+        )
+        await self.conn.execute(
+            "DELETE FROM mod_role_permissions WHERE guild_id = ? AND binded_role_id = ?",
+            (guild_id, role_id),
+        )
+        await self.conn.commit()
+        return cursor.rowcount > 0
+
+    async def get_binded_roles(self, guild_id: int) -> list[BoundRoleEntry]:
+        async with self.conn.execute(
+            """
+            SELECT role_id, bind_name
+            FROM binded_roles
+            WHERE guild_id = ?
+            ORDER BY bind_name COLLATE NOCASE
+            """,
+            (guild_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [BoundRoleEntry(role_id=int(r[0]), bind_name=str(r[1])) for r in rows]
+
+    async def get_binded_role_by_id(
+        self, guild_id: int, role_id: int
+    ) -> BoundRoleEntry | None:
+        async with self.conn.execute(
+            "SELECT role_id, bind_name FROM binded_roles WHERE guild_id = ? AND role_id = ? LIMIT 1",
+            (guild_id, role_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        return BoundRoleEntry(role_id=int(row[0]), bind_name=str(row[1]))
+
+    async def get_binded_role_by_name(
+        self, guild_id: int, bind_name: str
+    ) -> BoundRoleEntry | None:
+        clean = bind_name.strip().lower()
+        async with self.conn.execute(
+            "SELECT role_id, bind_name FROM binded_roles WHERE guild_id = ? AND bind_name = ? LIMIT 1",
+            (guild_id, clean),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        return BoundRoleEntry(role_id=int(row[0]), bind_name=str(row[1]))
+
+    async def map_mod_permission(
+        self, guild_id: int, mod_role_id: int, binded_role_id: int
+    ) -> bool:
+        cursor = await self.conn.execute(
+            """
+            INSERT OR IGNORE INTO mod_role_permissions (guild_id, mod_role_id, binded_role_id)
+            VALUES (?, ?, ?)
+            """,
+            (guild_id, mod_role_id, binded_role_id),
+        )
+        await self.conn.commit()
+        return cursor.rowcount > 0
+
+    async def unmap_mod_permission(
+        self, guild_id: int, mod_role_id: int, binded_role_id: int
+    ) -> bool:
+        cursor = await self.conn.execute(
+            """
+            DELETE FROM mod_role_permissions
+            WHERE guild_id = ? AND mod_role_id = ? AND binded_role_id = ?
+            """,
+            (guild_id, mod_role_id, binded_role_id),
+        )
+        await self.conn.commit()
+        return cursor.rowcount > 0
+
+    async def get_mod_allowed_binded_roles(
+        self, guild_id: int, mod_role_ids: set[int] | list[int]
+    ) -> list[BoundRoleEntry]:
+        ids = [int(rid) for rid in mod_role_ids]
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        query = f"""
+            SELECT DISTINCT b.role_id, b.bind_name
+            FROM mod_role_permissions p
+            JOIN binded_roles b
+              ON b.guild_id = p.guild_id AND b.role_id = p.binded_role_id
+            WHERE p.guild_id = ? AND p.mod_role_id IN ({placeholders})
+            ORDER BY b.bind_name COLLATE NOCASE
+        """
+        async with self.conn.execute(query, (guild_id, *ids)) as cursor:
+            rows = await cursor.fetchall()
+        return [BoundRoleEntry(role_id=int(r[0]), bind_name=str(r[1])) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Guild Settings (Role Log Channel Hook)
+    # ------------------------------------------------------------------
+
+    async def get_role_log_channel_id(self, guild_id: int) -> int | None:
+        async with self.conn.execute(
+            "SELECT role_log_channel_id FROM guild_settings WHERE guild_id = ? LIMIT 1",
+            (guild_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None or row[0] is None:
+            return None
+        return int(row[0])
+
+    async def set_role_log_channel_id(
+        self, guild_id: int, channel_id: int | None
+    ) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO guild_settings (guild_id, role_log_channel_id)
+            VALUES (?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET role_log_channel_id = excluded.role_log_channel_id
+            """,
+            (guild_id, channel_id),
+        )
+        await self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # Activated AI Chat Channels
+    # ------------------------------------------------------------------
+
+    async def add_chat_channel(self, guild_id: int, channel_id: int) -> bool:
+        cursor = await self.conn.execute(
+            "INSERT OR IGNORE INTO chat_channels (guild_id, channel_id) VALUES (?, ?)",
+            (guild_id, channel_id),
+        )
+        await self.conn.commit()
+        return cursor.rowcount > 0
+
+    async def remove_chat_channel(self, guild_id: int, channel_id: int) -> bool:
+        cursor = await self.conn.execute(
+            "DELETE FROM chat_channels WHERE guild_id = ? AND channel_id = ?",
+            (guild_id, channel_id),
+        )
+        await self.conn.commit()
+        return cursor.rowcount > 0
+
+    async def get_chat_channels(self, guild_id: int) -> list[int]:
+        async with self.conn.execute(
+            "SELECT channel_id FROM chat_channels WHERE guild_id = ? ORDER BY channel_id",
+            (guild_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [int(row[0]) for row in rows]
+
+    async def get_all_chat_channels(self) -> list[tuple[int, int]]:
+        async with self.conn.execute(
+            "SELECT guild_id, channel_id FROM chat_channels"
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [(int(r[0]), int(r[1])) for r in rows]
+
+    async def is_chat_channel(self, guild_id: int, channel_id: int) -> bool:
+        async with self.conn.execute(
+            "SELECT 1 FROM chat_channels WHERE guild_id = ? AND channel_id = ? LIMIT 1",
+            (guild_id, channel_id),
         ) as cursor:
             row = await cursor.fetchone()
         return row is not None
@@ -921,11 +1043,12 @@ class Database:
         return GuildSettings(
             guild_id=guild_id,
             prefixes=await self.get_prefixes_ordered(guild_id),
-            management_roles=await self.get_management_roles(guild_id),
-            staff_roles=await self.get_staff_roles(guild_id),
-            perk_roles=await self.get_perk_roles_detailed(guild_id),
-            chat_channels=await self.get_chat_channels(guild_id),
             bot_admins=await self.get_bot_admins(guild_id),
+            management_roles=await self.get_management_roles(guild_id),
+            mod_roles=await self.get_mod_roles(guild_id),
+            binded_roles=await self.get_binded_roles(guild_id),
+            chat_channels=await self.get_chat_channels(guild_id),
             always_on_247=await self.is_247_enabled(guild_id),
             proactive_enabled=await self.is_proactive_enabled(guild_id),
+            role_log_channel_id=await self.get_role_log_channel_id(guild_id),
         )
