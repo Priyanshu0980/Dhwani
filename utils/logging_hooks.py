@@ -113,3 +113,22 @@ async def log_vc_action(
         target_id,
         details,
     )
+
+
+async def log_chat_mod_action(
+    guild: discord.Guild,
+    action: str,
+    actor: discord.Member | discord.ClientUser,
+    target: discord.Member | discord.abc.GuildChannel | None = None,
+    details: str = "",
+) -> None:
+    """Future-proof logging hook called after every chat moderation action."""
+    target_id = getattr(target, "id", None)
+    logger.debug(
+        "Chat mod action hook | guild=%s action=%s actor=%s target=%s details=%s",
+        guild.id,
+        action,
+        actor.id,
+        target_id,
+        details,
+    )

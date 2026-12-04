@@ -22,6 +22,7 @@ INITIAL_EXTENSIONS: tuple[str, ...] = (
     "cogs.config",
     "cogs.roles",
     "cogs.vc",
+    "cogs.chatmod",
     "cogs.music",
     "cogs.chat",
     "cogs.afk",
@@ -130,9 +131,18 @@ class DhwaniBot(commands.Bot):
                         "Voice Channel Controls (`?vc*`)",
                         (
                             f"`{primary}vcreq @user` • `{primary}vcinv @user` (member VC requests)\n"
-                            f"`{primary}vcpull @user` • `{primary}vcdrag @user #vc` • `{primary}vcdragme @user` • `{primary}vcdc @user` (Management+)\n"
+                            f"`{primary}vcpull @user` • `{primary}vcdrag @user #vc` • `{primary}vcdragme @user` • `{primary}vcdc @user`\n"
                             f"`{primary}vcmute` / `vcunmute` • `{primary}vcdeaf` / `vcundeaf` • `{primary}vcban` / `vcunban` • `{primary}vchistory @user`\n"
                             f"`{primary}vcpullall #vc` • `{primary}vcbomb @user` • `{primary}vcbomb stop @user` (Admin+)"
+                        ),
+                    ),
+                    (
+                        "Chat Moderation (`?warn`, `?mute`, `?jail`, `?purge`)",
+                        (
+                            f"`{primary}warn @user [reason]` • `{primary}unwarn @user <id>` • `{primary}warnings @user`\n"
+                            f"`{primary}mute @user [dur] [reason]` • `{primary}unmute` • `{primary}jail` • `{primary}unjail`\n"
+                            f"`{primary}purge <1-50>` • `{primary}purge @user <1-50>` • `{primary}purge bots <1-50>` • `{primary}chathistory @user`\n"
+                            f"`{primary}lock` • `{primary}unlock` (Admin+)"
                         ),
                     ),
                     (

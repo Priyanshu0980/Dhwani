@@ -148,6 +148,13 @@ class ConfigCog(commands.Cog, name="Config"):
             f"• `{entry.bind_name}` -> {_fmt_role(entry.role_id)}"
             for entry in settings.binded_roles
         ]
+        vc_mod_items = [_fmt_role(rid) for rid in settings.vc_mod_roles]
+        chat_mod_items = [_fmt_role(rid) for rid in settings.chat_mod_roles]
+        jail_display = (
+            _fmt_role(settings.jail_role_id)
+            if settings.jail_role_id is not None
+            else "None configured"
+        )
 
         await send_info(
             ctx,
@@ -158,6 +165,9 @@ class ConfigCog(commands.Cog, name="Config"):
                 ("Management Roles", _format_inline_truncated(mgmt_items)),
                 ("Mod Roles", _format_truncated(mod_items)),
                 ("Binded Roles", _format_truncated(binded_items)),
+                ("VC Mods", _format_inline_truncated(vc_mod_items)),
+                ("Chat Mods", _format_inline_truncated(chat_mod_items)),
+                ("Jail Role", jail_display),
             ],
             footer="Dhwani • Configuration",
         )
@@ -761,6 +771,157 @@ class ConfigCog(commands.Cog, name="Config"):
             ctx,
             f"Binded Roles — {ctx.guild.name}",
             _format_truncated(items) if items else "No binded roles configured yet.",
+            footer="Dhwani • Configuration",
+        )
+
+    # ------------------------------------------------------------------
+    # VC Mod, Chat Mod & Jail Role Config Commands
+    # ------------------------------------------------------------------
+
+    async def _handle_tier_mod_toggle(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        *,
+        tier_label: str,
+        role: discord.Role | None,
+        get_fn,
+        toggle_fn,
+    ) -> None:
+        if not await self._require_config_access(ctx) or ctx.guild is None:
+            return
+
+        current_ids = await get_fn(ctx.guild.id)
+        if role is None:
+            items = [
+                f"• {(r.mention if (r := ctx.guild.get_role(rid)) else f'`Deleted Role ({rid})`')}"
+                for rid in current_ids
+            ]
+            await send_info(
+                ctx,
+                f"{tier_label} Roles — {ctx.guild.name}",
+                _format_truncated(items)
+                if items
+                else f"No {tier_label} roles configured.",
+                footer="Dhwani • Configuration",
+            )
+            return
+
+        if role.id not in current_ids and (role.is_default() or role.managed):
+            await send_error(
+                ctx,
+                "This role can't be added.",
+                "Managed or `@everyone` roles cannot be added.",
+                footer="Dhwani • Configuration",
+            )
+            return
+
+        added = await toggle_fn(ctx.guild.id, role.id)
+        if added:
+            await send_success(
+                ctx,
+                f"{tier_label} Role Added",
+                f"{role.mention} now has **{tier_label}** access in **{ctx.guild.name}**.",
+                footer="Dhwani • Configuration",
+            )
+        else:
+            await send_neutral(
+                ctx,
+                f"{tier_label} Role Removed",
+                f"Removed {role.mention} from **{tier_label}** roles.",
+                footer="Dhwani • Configuration",
+            )
+
+    @config_group.command(
+        name="vc-mod",
+        description="Toggle a VC Mod role, or omit @role to list VC Mod roles.",
+    )
+    @app_commands.describe(role="Optional role to toggle as a VC Mod role.")
+    async def config_vc_mod(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        role: discord.Role | None = None,
+    ) -> None:
+        await self._handle_tier_mod_toggle(
+            ctx,
+            tier_label="VC Mod",
+            role=role,
+            get_fn=self.bot.db.get_vc_mod_roles,
+            toggle_fn=self.bot.db.toggle_vc_mod_role,
+        )
+
+    @config_group.command(
+        name="chat-mod",
+        description="Toggle a Chat Mod role, or omit @role to list Chat Mod roles.",
+    )
+    @app_commands.describe(role="Optional role to toggle as a Chat Mod role.")
+    async def config_chat_mod(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        role: discord.Role | None = None,
+    ) -> None:
+        await self._handle_tier_mod_toggle(
+            ctx,
+            tier_label="Chat Mod",
+            role=role,
+            get_fn=self.bot.db.get_chat_mod_roles,
+            toggle_fn=self.bot.db.toggle_chat_mod_role,
+        )
+
+    @config_group.command(
+        name="jail-role",
+        description="Set the @Jailed role, or omit @role to view the current jail role.",
+    )
+    @app_commands.describe(role="Optional role to use for jailing members.")
+    async def config_jail_role(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        role: discord.Role | None = None,
+    ) -> None:
+        if not await self._require_config_access(ctx) or ctx.guild is None:
+            return
+
+        if role is None:
+            jail_role_id = await self.bot.db.get_jail_role_id(ctx.guild.id)
+            if jail_role_id is None:
+                desc = "No jail role is currently configured. Use `?config jail-role @role` to set one."
+            else:
+                resolved = ctx.guild.get_role(jail_role_id)
+                desc = (
+                    f"Current jail role: {resolved.mention}"
+                    if resolved
+                    else f"Configured jail role (`Deleted Role {jail_role_id}`) no longer exists. Set a new one with `?config jail-role @role`."
+                )
+            await send_info(
+                ctx,
+                f"Jail Role — {ctx.guild.name}",
+                desc,
+                footer="Dhwani • Configuration",
+            )
+            return
+
+        if role.is_default() or role.managed:
+            await send_error(
+                ctx,
+                "Invalid Jail Role",
+                "Managed or `@everyone` roles cannot be used as the jail role.",
+                footer="Dhwani • Configuration",
+            )
+            return
+
+        if ctx.guild.me.top_role <= role:
+            await send_error(
+                ctx,
+                "Role Hierarchy Conflict",
+                f"{role.mention} must be positioned strictly **below** Dhwani's highest role ({ctx.guild.me.top_role.mention}).",
+                footer="Dhwani • Configuration",
+            )
+            return
+
+        await self.bot.db.set_jail_role_id(ctx.guild.id, role.id)
+        await send_success(
+            ctx,
+            "Jail Role Updated",
+            f"Set {role.mention} as the server's **Jail Role** in **{ctx.guild.name}**.",
             footer="Dhwani • Configuration",
         )
 

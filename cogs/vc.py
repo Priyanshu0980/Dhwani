@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-import re
 import time
 from typing import TYPE_CHECKING, Literal
 
@@ -13,6 +12,11 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from utils.duration import (
+    format_expiry as _format_expiry,
+    parse_duration,
+    split_duration_and_reason as _split_duration_and_reason,
+)
 from utils.embeds import (
     error_embed,
     info_embed,
@@ -21,43 +25,22 @@ from utils.embeds import (
     send_info,
     send_neutral,
     send_success,
-    success_embed,
 )
 from utils.logging_hooks import log_vc_action
-from utils.permissions import is_management_member, is_owner_or_server_admin
+from utils.permissions import (
+    is_management_member,
+    is_owner_or_server_admin,
+    is_vc_mod_member,
+)
 
 if TYPE_CHECKING:
+    from database import VcHistoryRecord
     from main import DhwaniBot
 
 logger = logging.getLogger("dhwani.vc")
 
-DURATION_TOKEN_RE = re.compile(r"(\d+)([dhms])", re.IGNORECASE)
-UNIT_SECONDS: dict[str, int] = {
-    "s": 1,
-    "m": 60,
-    "h": 3600,
-    "d": 86400,
-}
-
 VC_BOMB_DURATION_SECONDS = 300  # Fixed 5-minute duration
 VC_BOMB_INTERVAL_SECONDS = 10   # Move every 10 seconds
-
-
-def parse_duration(raw: str | None) -> int | None:
-    """Parse shorthand durations like 10m, 2h, 1d, 30s, or 1h30m into seconds."""
-    if not raw:
-        return None
-    clean = raw.strip().lower()
-    if not clean:
-        return None
-    matches = DURATION_TOKEN_RE.findall(clean)
-    if not matches:
-        return None
-    reconstructed = "".join(f"{num}{unit}" for num, unit in matches)
-    if reconstructed != clean:
-        return None
-    total = sum(int(num) * UNIT_SECONDS[unit] for num, unit in matches)
-    return total if total > 0 else None
 
 
 def is_public_vc(channel: discord.VoiceChannel | discord.StageChannel) -> bool:
@@ -75,29 +58,6 @@ def is_non_hidden_vc(channel: discord.VoiceChannel | discord.StageChannel) -> bo
     """Return True if @everyone is allowed to view_channel."""
     perms = channel.permissions_for(channel.guild.default_role)
     return bool(perms.view_channel)
-
-
-def _split_duration_and_reason(
-    duration: str | None, reason: str | None
-) -> tuple[int | None, str | None, str]:
-    """Return (seconds, duration_label, clean_reason). Folds non-duration text into reason."""
-    if duration is None:
-        return None, None, (reason or "").strip()[:200] or "No reason provided"
-
-    secs = parse_duration(duration)
-    if secs is not None:
-        return (
-            secs,
-            duration.strip().lower(),
-            (reason or "").strip()[:200] or "No reason provided",
-        )
-
-    combined = f"{duration} {reason or ''}".strip()[:200]
-    return None, None, combined or "No reason provided"
-
-
-def _format_expiry(expires_at: int | None) -> str:
-    return f"<t:{expires_at}:R> (<t:{expires_at}:T>)" if expires_at else "Indefinite"
 
 
 class VcRequestView(discord.ui.View):
@@ -263,6 +223,114 @@ class VcRequestView(discord.ui.View):
         self.stop()
 
 
+VC_HISTORY_PER_PAGE = 6
+
+
+def _format_vc_history_lines(entries: list[VcHistoryRecord]) -> str:
+    """Render a slice of VC history entries into formatted bullet lines."""
+    lines: list[str] = []
+    for entry in entries:
+        dur_text = f" (`{entry.duration}`)" if entry.duration else ""
+        lines.append(
+            f"• **{entry.action_type.upper()}**{dur_text} by <@{entry.actor_id}> <t:{entry.created_at}:R>\n"
+            f"  ↳ *{entry.reason}*"
+        )
+    return "\n".join(lines)
+
+
+class VcHistoryView(discord.ui.View):
+    """Interactive 6-item pagination view for ?vchistory."""
+
+    def __init__(
+        self,
+        *,
+        invoker_id: int,
+        member_display_name: str,
+        guild_id: int,
+        records: list[VcHistoryRecord],
+    ) -> None:
+        super().__init__(timeout=60)
+        self.invoker_id = invoker_id
+        self.member_display_name = member_display_name
+        self.guild_id = guild_id
+        self.records = records
+        self.per_page = VC_HISTORY_PER_PAGE
+        self.page = 0
+        self.total_pages = max(1, (len(records) + self.per_page - 1) // self.per_page)
+        self.message: discord.Message | None = None
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        self.previous_button.disabled = self.page <= 0
+        self.next_button.disabled = self.page >= self.total_pages - 1
+
+    def build_embed(self) -> discord.Embed:
+        start = self.page * self.per_page
+        page_entries = self.records[start : start + self.per_page]
+        return info_embed(
+            f"VC History — {self.member_display_name}",
+            _format_vc_history_lines(page_entries),
+            footer=f"Dhwani • Page {self.page + 1}/{self.total_pages} ({len(self.records)} total)",
+            guild_id=self.guild_id,
+        )
+
+    async def on_timeout(self) -> None:
+        self.previous_button.disabled = True
+        self.next_button.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(
+                    view=self,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException:
+                pass
+
+    async def _check_invoker(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.invoker_id:
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "Not For You",
+                    f"Only <@{self.invoker_id}> can navigate these pages.",
+                    guild_id=self.guild_id,
+                ),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="Previous", style=discord.ButtonStyle.secondary)
+    async def previous_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self._check_invoker(interaction):
+            return
+        if self.page > 0:
+            self.page -= 1
+        self._sync_buttons()
+        await interaction.response.edit_message(
+            embed=self.build_embed(),
+            view=self,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @discord.ui.button(label="Next", style=discord.ButtonStyle.secondary)
+    async def next_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self._check_invoker(interaction):
+            return
+        if self.page < self.total_pages - 1:
+            self.page += 1
+        self._sync_buttons()
+        await interaction.response.edit_message(
+            embed=self.build_embed(),
+            view=self,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
 class VcCog(commands.Cog, name="VC"):
     """Voice Channel requests, moderation, persistent bans, vcdragme, vchistory, and vcbomb."""
 
@@ -289,8 +357,26 @@ class VcCog(commands.Cog, name="VC"):
     async def can_use_vc_mod(
         self, guild: discord.Guild, member: discord.Member
     ) -> bool:
-        """Extension point for VC moderation access (Owner / Admin / Management)."""
-        return await is_management_member(self.bot, guild, member)
+        """VC Mod access check (Owner / Admin / Management / VC Mod roles)."""
+        return await is_vc_mod_member(self.bot, guild, member)
+
+    async def _require_vc_mod(
+        self, ctx: commands.Context[DhwaniBot]
+    ) -> bool:
+        if ctx.guild is None or not isinstance(ctx.author, discord.Member):
+            await send_error(
+                ctx, "Server Only", "This command can only be used inside a server."
+            )
+            return False
+        if not await self.can_use_vc_mod(ctx.guild, ctx.author):
+            await send_error(
+                ctx,
+                "Permission Denied",
+                "Only the **Server Owner**, **Server Administrators**, **Management Roles**, or **VC Mod Roles** can use this command.",
+                footer="Dhwani • VC Moderation",
+            )
+            return False
+        return True
 
     async def _require_management(
         self, ctx: commands.Context[DhwaniBot]
@@ -300,7 +386,7 @@ class VcCog(commands.Cog, name="VC"):
                 ctx, "Server Only", "This command can only be used inside a server."
             )
             return False
-        if not await self.can_use_vc_mod(ctx.guild, ctx.author):
+        if not await is_management_member(self.bot, ctx.guild, ctx.author):
             await send_error(
                 ctx,
                 "Permission Denied",
@@ -345,7 +431,9 @@ class VcCog(commands.Cog, name="VC"):
             if target.guild_permissions.administrator:
                 return False, "You cannot target a **Server Administrator**."
             mgmt_ids = set(await self.bot.db.get_management_roles(guild.id))
-            if {r.id for r in target.roles} & mgmt_ids:
+            if (
+                {r.id for r in target.roles} & mgmt_ids
+            ) and not await is_owner_or_server_admin(self.bot, guild, invoker):
                 return False, "You cannot target a **Management Role** holder."
             if target.top_role >= invoker.top_role:
                 return (
@@ -742,7 +830,7 @@ class VcCog(commands.Cog, name="VC"):
     async def vcdragme(
         self, ctx: commands.Context[DhwaniBot], member: discord.Member
     ) -> None:
-        if not await self._require_management(ctx) or ctx.guild is None:
+        if not await self._require_vc_mod(ctx) or ctx.guild is None:
             return
         assert isinstance(ctx.author, discord.Member)
 
@@ -868,7 +956,7 @@ class VcCog(commands.Cog, name="VC"):
         *,
         reason: str | None = None,
     ) -> None:
-        if not await self._require_management(ctx) or ctx.guild is None:
+        if not await self._require_vc_mod(ctx) or ctx.guild is None:
             return
         assert isinstance(ctx.author, discord.Member)
 
@@ -920,7 +1008,7 @@ class VcCog(commands.Cog, name="VC"):
         note = (
             "Applied immediately in VC."
             if in_vc
-            else "Member not in vc - will be in effect if he joins"
+            else "The member is currently not connected to a voice channel. This will take effect once they join."
         )
         await send_success(
             ctx,
@@ -944,7 +1032,13 @@ class VcCog(commands.Cog, name="VC"):
         *,
         reason: str = "No reason provided",
     ) -> None:
-        if not await self._require_management(ctx) or ctx.guild is None:
+        if not await self._require_vc_mod(ctx) or ctx.guild is None:
+            return
+        assert isinstance(ctx.author, discord.Member)
+
+        ok, block_reason = await self._can_target_member(ctx.guild, ctx.author, member)
+        if not ok:
+            await send_error(ctx, "Action Blocked", block_reason or "Cannot target member.", footer="Dhwani • VC Moderation")
             return
         if not ctx.guild.me.guild_permissions.mute_members:
             await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Mute Members** permission.", footer="Dhwani • VC Moderation")
@@ -965,7 +1059,7 @@ class VcCog(commands.Cog, name="VC"):
                 await self.bot.db.mark_vc_punishment_pending_revert(
                     ctx.guild.id, member.id, "mute"
                 )
-            note = "Member not in vc - will be in effect if he joins"
+            note = "The member is currently not connected to a voice channel. This will take effect once they join."
 
         await self.bot.db.add_vc_punishment_history(
             ctx.guild.id, member.id, "unmute", ctx.author.id, None, clean_reason
@@ -998,7 +1092,7 @@ class VcCog(commands.Cog, name="VC"):
         *,
         reason: str | None = None,
     ) -> None:
-        if not await self._require_management(ctx) or ctx.guild is None:
+        if not await self._require_vc_mod(ctx) or ctx.guild is None:
             return
         assert isinstance(ctx.author, discord.Member)
 
@@ -1050,7 +1144,7 @@ class VcCog(commands.Cog, name="VC"):
         note = (
             "Applied immediately in VC."
             if in_vc
-            else "Member not in vc - will be in effect if he joins"
+            else "The member is currently not connected to a voice channel. This will take effect once they join."
         )
         await send_success(
             ctx,
@@ -1074,7 +1168,13 @@ class VcCog(commands.Cog, name="VC"):
         *,
         reason: str = "No reason provided",
     ) -> None:
-        if not await self._require_management(ctx) or ctx.guild is None:
+        if not await self._require_vc_mod(ctx) or ctx.guild is None:
+            return
+        assert isinstance(ctx.author, discord.Member)
+
+        ok, block_reason = await self._can_target_member(ctx.guild, ctx.author, member)
+        if not ok:
+            await send_error(ctx, "Action Blocked", block_reason or "Cannot target member.", footer="Dhwani • VC Moderation")
             return
         if not ctx.guild.me.guild_permissions.deafen_members:
             await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Deafen Members** permission.", footer="Dhwani • VC Moderation")
@@ -1095,7 +1195,7 @@ class VcCog(commands.Cog, name="VC"):
                 await self.bot.db.mark_vc_punishment_pending_revert(
                     ctx.guild.id, member.id, "deaf"
                 )
-            note = "Member not in vc - will be in effect if he joins"
+            note = "The member is currently not connected to a voice channel. This will take effect once they join."
 
         await self.bot.db.add_vc_punishment_history(
             ctx.guild.id, member.id, "undeaf", ctx.author.id, None, clean_reason
@@ -1244,11 +1344,11 @@ class VcCog(commands.Cog, name="VC"):
     async def vchistory(
         self, ctx: commands.Context[DhwaniBot], member: discord.Member
     ) -> None:
-        if not await self._require_management(ctx) or ctx.guild is None:
+        if not await self._require_vc_mod(ctx) or ctx.guild is None:
             return
 
         records = await self.bot.db.get_vc_punishment_history(
-            ctx.guild.id, member.id, limit=10
+            ctx.guild.id, member.id, limit=150
         )
         if not records:
             await send_info(
@@ -1259,20 +1359,27 @@ class VcCog(commands.Cog, name="VC"):
             )
             return
 
-        lines: list[str] = []
-        for entry in records:
-            dur_text = f" (`{entry.duration}`)" if entry.duration else ""
-            lines.append(
-                f"• **{entry.action_type.upper()}**{dur_text} by <@{entry.actor_id}> <t:{entry.created_at}:R>\n"
-                f"  ↳ *{entry.reason}*"
+        if len(records) <= VC_HISTORY_PER_PAGE:
+            await send_info(
+                ctx,
+                f"VC History — {member.display_name}",
+                _format_vc_history_lines(records),
+                footer=f"Dhwani • Page 1/1 ({len(records)} total)",
             )
+            return
 
-        await send_info(
-            ctx,
-            f"VC History — {member.display_name}",
-            "\n".join(lines),
-            footer=f"Dhwani • Showing latest {len(records)} entry(s)",
+        view = VcHistoryView(
+            invoker_id=ctx.author.id,
+            member_display_name=member.display_name,
+            guild_id=ctx.guild.id,
+            records=records,
         )
+        sent = await ctx.send(
+            embed=view.build_embed(),
+            view=view,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        view.message = sent
 
     # ------------------------------------------------------------------
     # Admin-Only VC Commands (?vcpullall, ?vcbomb, ?vcbomb stop)

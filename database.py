@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
@@ -85,6 +86,45 @@ class VcHistoryRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class ChatWarningRecord:
+    """Persistent warning record for a guild member."""
+
+    id: int
+    guild_id: int
+    user_id: int
+    actor_id: int
+    reason: str
+    created_at: int
+    active: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveJailRecord:
+    """Active jail record holding saved role IDs to restore on unjail/expiry."""
+
+    guild_id: int
+    user_id: int
+    saved_role_ids: list[int]
+    expires_at: int | None
+    actor_id: int
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class ChatHistoryRecord:
+    """Permanent audit entry for chat moderation actions."""
+
+    id: int
+    guild_id: int
+    user_id: int
+    action_type: str
+    actor_id: int
+    duration: str | None
+    reason: str
+    created_at: int
+
+
+@dataclass(frozen=True, slots=True)
 class GuildSettings:
     """Snapshot of all persisted settings for a single Discord guild."""
 
@@ -94,10 +134,13 @@ class GuildSettings:
     management_roles: list[int] = field(default_factory=list)
     mod_roles: list[BoundRoleEntry] = field(default_factory=list)
     binded_roles: list[BoundRoleEntry] = field(default_factory=list)
+    vc_mod_roles: list[int] = field(default_factory=list)
+    chat_mod_roles: list[int] = field(default_factory=list)
     chat_channels: list[int] = field(default_factory=list)
     always_on_247: bool = False
     proactive_enabled: bool = False
     role_log_channel_id: int | None = None
+    jail_role_id: int | None = None
 
 
 class Database:
@@ -183,7 +226,20 @@ class Database:
 
             CREATE TABLE IF NOT EXISTS guild_settings (
                 guild_id            INTEGER PRIMARY KEY,
-                role_log_channel_id INTEGER DEFAULT NULL
+                role_log_channel_id INTEGER DEFAULT NULL,
+                jail_role_id        INTEGER DEFAULT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS vc_mod_roles (
+                guild_id INTEGER NOT NULL,
+                role_id  INTEGER NOT NULL,
+                PRIMARY KEY (guild_id, role_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS chat_mod_roles (
+                guild_id INTEGER NOT NULL,
+                role_id  INTEGER NOT NULL,
+                PRIMARY KEY (guild_id, role_id)
             );
 
             CREATE TABLE IF NOT EXISTS chat_channels (
@@ -268,6 +324,37 @@ class Database:
                 details      TEXT NOT NULL,
                 created_at   INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS chat_warnings (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id   INTEGER NOT NULL,
+                user_id    INTEGER NOT NULL,
+                actor_id   INTEGER NOT NULL,
+                reason     TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                active     INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS active_jails (
+                guild_id       INTEGER NOT NULL,
+                user_id        INTEGER NOT NULL,
+                saved_role_ids TEXT NOT NULL,
+                expires_at     INTEGER DEFAULT NULL,
+                actor_id       INTEGER NOT NULL,
+                reason         TEXT NOT NULL,
+                PRIMARY KEY (guild_id, user_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS chat_punishment_history (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id    INTEGER NOT NULL,
+                user_id     INTEGER NOT NULL,
+                action_type TEXT NOT NULL,
+                actor_id    INTEGER NOT NULL,
+                duration    TEXT DEFAULT NULL,
+                reason      TEXT NOT NULL,
+                created_at  INTEGER NOT NULL
+            );
             """
         )
         await self.conn.commit()
@@ -307,6 +394,13 @@ class Database:
                     SELECT guild_id, role_id, LOWER(alias_name) FROM perk_roles
                     """
                 )
+
+        async with self.conn.execute("PRAGMA table_info(guild_settings)") as cursor:
+            guild_settings_cols = {row[1] for row in await cursor.fetchall()}
+        if "jail_role_id" not in guild_settings_cols:
+            await self.conn.execute(
+                "ALTER TABLE guild_settings ADD COLUMN jail_role_id INTEGER DEFAULT NULL"
+            )
 
         await self.conn.commit()
 
@@ -720,6 +814,79 @@ class Database:
             (guild_id, channel_id),
         )
         await self.conn.commit()
+
+    async def get_jail_role_id(self, guild_id: int) -> int | None:
+        async with self.conn.execute(
+            "SELECT jail_role_id FROM guild_settings WHERE guild_id = ? LIMIT 1",
+            (guild_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None or row[0] is None:
+            return None
+        return int(row[0])
+
+    async def set_jail_role_id(
+        self, guild_id: int, role_id: int | None
+    ) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO guild_settings (guild_id, jail_role_id)
+            VALUES (?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET jail_role_id = excluded.jail_role_id
+            """,
+            (guild_id, role_id),
+        )
+        await self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # VC Mod & Chat Mod Role Tiers
+    # ------------------------------------------------------------------
+
+    async def _toggle_role_membership(
+        self, table: str, guild_id: int, role_id: int
+    ) -> bool:
+        async with self.conn.execute(
+            f"SELECT 1 FROM {table} WHERE guild_id = ? AND role_id = ? LIMIT 1",
+            (guild_id, role_id),
+        ) as cursor:
+            exists = (await cursor.fetchone()) is not None
+
+        if exists:
+            await self.conn.execute(
+                f"DELETE FROM {table} WHERE guild_id = ? AND role_id = ?",
+                (guild_id, role_id),
+            )
+            await self.conn.commit()
+            return False
+
+        await self.conn.execute(
+            f"INSERT INTO {table} (guild_id, role_id) VALUES (?, ?)",
+            (guild_id, role_id),
+        )
+        await self.conn.commit()
+        return True
+
+    async def _get_role_ids(self, table: str, guild_id: int) -> list[int]:
+        async with self.conn.execute(
+            f"SELECT role_id FROM {table} WHERE guild_id = ? ORDER BY role_id",
+            (guild_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [int(row[0]) for row in rows]
+
+    async def toggle_vc_mod_role(self, guild_id: int, role_id: int) -> bool:
+        """Toggle a VC Mod role. Returns True if added, False if removed."""
+        return await self._toggle_role_membership("vc_mod_roles", guild_id, role_id)
+
+    async def get_vc_mod_roles(self, guild_id: int) -> list[int]:
+        return await self._get_role_ids("vc_mod_roles", guild_id)
+
+    async def toggle_chat_mod_role(self, guild_id: int, role_id: int) -> bool:
+        """Toggle a Chat Mod role. Returns True if added, False if removed."""
+        return await self._toggle_role_membership("chat_mod_roles", guild_id, role_id)
+
+    async def get_chat_mod_roles(self, guild_id: int) -> list[int]:
+        return await self._get_role_ids("chat_mod_roles", guild_id)
 
     # ------------------------------------------------------------------
     # Activated AI Chat Channels
@@ -1361,6 +1528,232 @@ class Database:
         await self.conn.commit()
 
     # ------------------------------------------------------------------
+    # Chat Moderation (Warnings, Active Jails, History)
+    # ------------------------------------------------------------------
+
+    async def add_chat_warning(
+        self,
+        guild_id: int,
+        user_id: int,
+        actor_id: int,
+        reason: str,
+        created_at: int | None = None,
+    ) -> int:
+        ts = created_at if created_at is not None else int(time.time())
+        cursor = await self.conn.execute(
+            """
+            INSERT INTO chat_warnings (guild_id, user_id, actor_id, reason, created_at, active)
+            VALUES (?, ?, ?, ?, ?, 1)
+            """,
+            (guild_id, user_id, actor_id, reason, ts),
+        )
+        await self.conn.commit()
+        assert cursor.lastrowid is not None
+        return int(cursor.lastrowid)
+
+    async def deactivate_chat_warning(
+        self, guild_id: int, user_id: int, warn_id: int
+    ) -> ChatWarningRecord | None:
+        async with self.conn.execute(
+            """
+            SELECT id, guild_id, user_id, actor_id, reason, created_at, active
+            FROM chat_warnings
+            WHERE id = ? AND guild_id = ? AND user_id = ? AND active = 1
+            LIMIT 1
+            """,
+            (warn_id, guild_id, user_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+
+        await self.conn.execute(
+            "UPDATE chat_warnings SET active = 0 WHERE id = ? AND guild_id = ? AND user_id = ?",
+            (warn_id, guild_id, user_id),
+        )
+        await self.conn.commit()
+        return ChatWarningRecord(
+            id=int(row[0]),
+            guild_id=int(row[1]),
+            user_id=int(row[2]),
+            actor_id=int(row[3]),
+            reason=str(row[4]),
+            created_at=int(row[5]),
+            active=False,
+        )
+
+    async def get_active_chat_warnings(
+        self, guild_id: int, user_id: int, limit: int = 150
+    ) -> list[ChatWarningRecord]:
+        async with self.conn.execute(
+            """
+            SELECT id, guild_id, user_id, actor_id, reason, created_at, active
+            FROM chat_warnings
+            WHERE guild_id = ? AND user_id = ? AND active = 1
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (guild_id, user_id, limit),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            ChatWarningRecord(
+                id=int(r[0]),
+                guild_id=int(r[1]),
+                user_id=int(r[2]),
+                actor_id=int(r[3]),
+                reason=str(r[4]),
+                created_at=int(r[5]),
+                active=bool(r[6]),
+            )
+            for r in rows
+        ]
+
+    async def count_recent_active_warnings(
+        self, guild_id: int, user_id: int, since_ts: int
+    ) -> int:
+        async with self.conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM chat_warnings
+            WHERE guild_id = ? AND user_id = ? AND active = 1 AND created_at >= ?
+            """,
+            (guild_id, user_id, since_ts),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return int(row[0]) if row else 0
+
+    async def upsert_active_jail(
+        self,
+        guild_id: int,
+        user_id: int,
+        saved_role_ids: list[int],
+        expires_at: int | None,
+        actor_id: int,
+        reason: str,
+    ) -> None:
+        encoded = json.dumps([int(rid) for rid in saved_role_ids])
+        await self.conn.execute(
+            """
+            INSERT INTO active_jails (guild_id, user_id, saved_role_ids, expires_at, actor_id, reason)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                saved_role_ids = excluded.saved_role_ids,
+                expires_at = excluded.expires_at,
+                actor_id = excluded.actor_id,
+                reason = excluded.reason
+            """,
+            (guild_id, user_id, encoded, expires_at, actor_id, reason),
+        )
+        await self.conn.commit()
+
+    def _row_to_active_jail(self, r: aiosqlite.Row | tuple) -> ActiveJailRecord:
+        try:
+            parsed = json.loads(str(r[2]))
+            role_ids = [int(x) for x in parsed if isinstance(x, int)]
+        except (ValueError, TypeError):
+            role_ids = []
+        return ActiveJailRecord(
+            guild_id=int(r[0]),
+            user_id=int(r[1]),
+            saved_role_ids=role_ids,
+            expires_at=int(r[3]) if r[3] is not None else None,
+            actor_id=int(r[4]),
+            reason=str(r[5]),
+        )
+
+    async def get_active_jail(
+        self, guild_id: int, user_id: int
+    ) -> ActiveJailRecord | None:
+        async with self.conn.execute(
+            """
+            SELECT guild_id, user_id, saved_role_ids, expires_at, actor_id, reason
+            FROM active_jails
+            WHERE guild_id = ? AND user_id = ?
+            LIMIT 1
+            """,
+            (guild_id, user_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return self._row_to_active_jail(row) if row is not None else None
+
+    async def delete_active_jail(
+        self, guild_id: int, user_id: int
+    ) -> ActiveJailRecord | None:
+        record = await self.get_active_jail(guild_id, user_id)
+        if record is None:
+            return None
+        await self.conn.execute(
+            "DELETE FROM active_jails WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        await self.conn.commit()
+        return record
+
+    async def get_expired_active_jails(
+        self, now_ts: int
+    ) -> list[ActiveJailRecord]:
+        async with self.conn.execute(
+            """
+            SELECT guild_id, user_id, saved_role_ids, expires_at, actor_id, reason
+            FROM active_jails
+            WHERE expires_at IS NOT NULL AND expires_at <= ?
+            """,
+            (now_ts,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [self._row_to_active_jail(r) for r in rows]
+
+    async def add_chat_punishment_history(
+        self,
+        guild_id: int,
+        user_id: int,
+        action_type: str,
+        actor_id: int,
+        duration: str | None,
+        reason: str,
+        created_at: int | None = None,
+    ) -> None:
+        ts = created_at if created_at is not None else int(time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO chat_punishment_history (
+                guild_id, user_id, action_type, actor_id, duration, reason, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (guild_id, user_id, action_type, actor_id, duration, reason, ts),
+        )
+        await self.conn.commit()
+
+    async def get_chat_punishment_history(
+        self, guild_id: int, user_id: int, limit: int = 150
+    ) -> list[ChatHistoryRecord]:
+        async with self.conn.execute(
+            """
+            SELECT id, guild_id, user_id, action_type, actor_id, duration, reason, created_at
+            FROM chat_punishment_history
+            WHERE guild_id = ? AND user_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (guild_id, user_id, limit),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            ChatHistoryRecord(
+                id=int(r[0]),
+                guild_id=int(r[1]),
+                user_id=int(r[2]),
+                action_type=str(r[3]),
+                actor_id=int(r[4]),
+                duration=str(r[5]) if r[5] is not None else None,
+                reason=str(r[6]),
+                created_at=int(r[7]),
+            )
+            for r in rows
+        ]
+
+    # ------------------------------------------------------------------
     # Aggregate Snapshot
     # ------------------------------------------------------------------
 
@@ -1372,8 +1765,11 @@ class Database:
             management_roles=await self.get_management_roles(guild_id),
             mod_roles=await self.get_mod_roles(guild_id),
             binded_roles=await self.get_binded_roles(guild_id),
+            vc_mod_roles=await self.get_vc_mod_roles(guild_id),
+            chat_mod_roles=await self.get_chat_mod_roles(guild_id),
             chat_channels=await self.get_chat_channels(guild_id),
             always_on_247=await self.is_247_enabled(guild_id),
             proactive_enabled=await self.is_proactive_enabled(guild_id),
             role_log_channel_id=await self.get_role_log_channel_id(guild_id),
+            jail_role_id=await self.get_jail_role_id(guild_id),
         )
