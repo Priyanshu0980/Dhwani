@@ -1,4 +1,4 @@
-"""Chat moderation, warnings, timeouts, role-saving jails, purge, history, and channel locks."""
+"""Chat moderation, warnings, timeouts, role-saving jails, purge, cases, history, and channel locks."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import datetime
 import logging
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import discord
 from discord import app_commands
@@ -28,7 +28,7 @@ from utils.permissions import (
 )
 
 if TYPE_CHECKING:
-    from database import ChatHistoryRecord, ChatWarningRecord
+    from database import CaseRecord, ChatHistoryRecord, ChatWarningRecord
     from main import DhwaniBot
 
 logger = logging.getLogger("dhwani.chatmod")
@@ -36,11 +36,13 @@ logger = logging.getLogger("dhwani.chatmod")
 CHAT_MOD_PER_PAGE = 6
 DEFAULT_MOD_SECONDS = 4 * 3600  # 4 hours
 DEFAULT_MOD_LABEL = "4h"
+MIN_MUTE_SECONDS = 60  # 1 minute
+MAX_TIMEOUT_SECONDS = 28 * 86400  # 28 days (Discord API limit)
+MIN_JAIL_SECONDS = 3600  # 1 hour
 DEFAULT_REASON = "No reason provided."
 AUTO_JAIL_REASON = "Automatic jail: Received 3 warnings within 24 hours."
 AUTO_JAIL_THRESHOLD = 3
 WARN_WINDOW_SECONDS = 86400  # 24 hours
-MAX_TIMEOUT_SECONDS = 28 * 86400  # 28 days (Discord API limit)
 MAX_PURGE_AMOUNT = 50
 
 
@@ -62,6 +64,19 @@ def _format_chat_history_lines(entries: list[ChatHistoryRecord]) -> str:
         dur_text = f" (`{entry.duration}`)" if entry.duration else ""
         lines.append(
             f"• **{entry.action_type.upper()}**{dur_text} by <@{entry.actor_id}> <t:{entry.created_at}:R>\n"
+            f"  ↳ *{entry.reason}*"
+        )
+    return "\n".join(lines)
+
+
+def _format_case_lines(entries: list[CaseRecord]) -> str:
+    """Format unified moderation case entries into bullet lines."""
+    lines: list[str] = []
+    for entry in entries:
+        dur_part = f" • Duration: `{entry.duration}`" if entry.duration else ""
+        lines.append(
+            f"• **Case `{entry.case_id}`** | **{entry.action_type.upper()}** — <t:{entry.created_at}:R>\n"
+            f"  Target: <@{entry.target_id}> • Mod: <@{entry.actor_id}>{dur_part}\n"
             f"  ↳ *{entry.reason}*"
         )
     return "\n".join(lines)
@@ -162,8 +177,176 @@ class ChatModPaginationView(discord.ui.View):
         )
 
 
+class CasesPaginationView(discord.ui.View):
+    """6-item paginated ?cases viewer with All / Received / Issued filters."""
+
+    def __init__(
+        self,
+        *,
+        invoker_id: int,
+        member_id: int,
+        member_display_name: str,
+        guild_id: int,
+        all_cases: list[CaseRecord],
+    ) -> None:
+        super().__init__(timeout=60)
+        self.invoker_id = invoker_id
+        self.member_id = member_id
+        self.member_display_name = member_display_name
+        self.guild_id = guild_id
+        self.all_cases = all_cases
+        self.per_page = CHAT_MOD_PER_PAGE
+        self.mode: Literal["all", "received", "issued"] = "all"
+        self.page = 0
+        self.message: discord.Message | None = None
+        self._sync_controls()
+
+    def _filtered_cases(self) -> list[CaseRecord]:
+        if self.mode == "received":
+            return [c for c in self.all_cases if c.target_id == self.member_id]
+        if self.mode == "issued":
+            return [c for c in self.all_cases if c.actor_id == self.member_id]
+        return self.all_cases
+
+    def _sync_controls(self) -> None:
+        filtered = self._filtered_cases()
+        total_pages = max(1, (len(filtered) + self.per_page - 1) // self.per_page)
+        self.page = min(self.page, total_pages - 1)
+        self.previous_button.disabled = self.page <= 0
+        self.next_button.disabled = self.page >= total_pages - 1
+
+        self.filter_all_button.style = (
+            discord.ButtonStyle.primary
+            if self.mode == "all"
+            else discord.ButtonStyle.secondary
+        )
+        self.filter_received_button.style = (
+            discord.ButtonStyle.primary
+            if self.mode == "received"
+            else discord.ButtonStyle.secondary
+        )
+        self.filter_issued_button.style = (
+            discord.ButtonStyle.primary
+            if self.mode == "issued"
+            else discord.ButtonStyle.secondary
+        )
+
+    def build_embed(self) -> discord.Embed:
+        filtered = self._filtered_cases()
+        total_pages = max(1, (len(filtered) + self.per_page - 1) // self.per_page)
+        start = self.page * self.per_page
+        page_entries = filtered[start : start + self.per_page]
+        body = (
+            _format_case_lines(page_entries)
+            if page_entries
+            else f"No **{self.mode}** cases found for <@{self.member_id}>."
+        )
+        return info_embed(
+            f"Cases — {self.member_display_name}",
+            body,
+            footer=(
+                f"Dhwani • Page {self.page + 1}/{total_pages} • "
+                f"Filter: {self.mode.title()} ({len(filtered)} case(s))"
+            ),
+            guild_id=self.guild_id,
+        )
+
+    async def _check_invoker(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.invoker_id:
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "Not For You",
+                    f"Only <@{self.invoker_id}> can inspect or filter these cases.",
+                    guild_id=self.guild_id,
+                ),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return False
+        return True
+
+    async def _apply_mode(
+        self,
+        interaction: discord.Interaction,
+        mode: Literal["all", "received", "issued"],
+    ) -> None:
+        if not await self._check_invoker(interaction):
+            return
+        self.mode = mode
+        self.page = 0
+        self._sync_controls()
+        await interaction.response.edit_message(
+            embed=self.build_embed(),
+            view=self,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    async def on_timeout(self) -> None:
+        for child in self.children:
+            if hasattr(child, "disabled"):
+                child.disabled = True  # type: ignore[attr-defined]
+        if self.message is not None:
+            try:
+                await self.message.edit(
+                    view=self,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException:
+                pass
+
+    @discord.ui.button(label="Previous", style=discord.ButtonStyle.secondary, row=0)
+    async def previous_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self._check_invoker(interaction):
+            return
+        if self.page > 0:
+            self.page -= 1
+        self._sync_controls()
+        await interaction.response.edit_message(
+            embed=self.build_embed(),
+            view=self,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @discord.ui.button(label="Next", style=discord.ButtonStyle.secondary, row=0)
+    async def next_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self._check_invoker(interaction):
+            return
+        filtered = self._filtered_cases()
+        total_pages = max(1, (len(filtered) + self.per_page - 1) // self.per_page)
+        if self.page < total_pages - 1:
+            self.page += 1
+        self._sync_controls()
+        await interaction.response.edit_message(
+            embed=self.build_embed(),
+            view=self,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @discord.ui.button(label="All", style=discord.ButtonStyle.primary, row=1)
+    async def filter_all_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await self._apply_mode(interaction, "all")
+
+    @discord.ui.button(label="Received", style=discord.ButtonStyle.secondary, row=1)
+    async def filter_received_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await self._apply_mode(interaction, "received")
+
+    @discord.ui.button(label="Issued", style=discord.ButtonStyle.secondary, row=1)
+    async def filter_issued_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await self._apply_mode(interaction, "issued")
+
+
 class ChatModCog(commands.Cog, name="ChatMod"):
-    """Chat moderation commands: warn, mute, jail, purge, chathistory, lock/unlock."""
+    """Chat moderation commands: warn, mute, jail, purge, chathistory, cases, lock/unlock."""
 
     def __init__(self, bot: DhwaniBot) -> None:
         self.bot = bot
@@ -266,9 +449,10 @@ class ChatModCog(commands.Cog, name="ChatMod"):
         description: str,
         *,
         footer: str,
+        sender: Callable[..., Any] = send_error,
     ) -> bool:
         try:
-            await send_error(member, title, description, footer=footer)
+            await sender(member, title, description, footer=footer)
             return True
         except (discord.Forbidden, discord.HTTPException):
             return False
@@ -311,10 +495,14 @@ class ChatModCog(commands.Cog, name="ChatMod"):
         duration_label: str,
         reason: str,
         history_action: str,
-    ) -> tuple[bool, str | None, int | None]:
+    ) -> tuple[bool, str | None, int | None, str | None]:
         jail_role, err = await self._resolve_jail_role(guild)
         if jail_role is None:
-            return False, err, None
+            return False, err, None, None
+
+        existing = await self.bot.db.get_active_jail(guild.id, member.id)
+        if existing is not None or jail_role in member.roles:
+            return False, "This member is already jailed.", None, None
 
         removable = [
             r
@@ -325,15 +513,7 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             and r.id != jail_role.id
             and r < guild.me.top_role
         ]
-
-        existing = await self.bot.db.get_active_jail(guild.id, member.id)
-        merged_saved: list[int] = list(existing.saved_role_ids) if existing else []
-        seen = set(merged_saved)
-        for r in removable:
-            if r.id not in seen:
-                merged_saved.append(r.id)
-                seen.add(r.id)
-
+        saved_ids = [r.id for r in removable]
         expires_at = int(time.time()) + duration_secs
 
         try:
@@ -342,18 +522,17 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                     *removable,
                     reason=f"{history_action} by {actor}: {reason}",
                 )
-            if jail_role not in member.roles:
-                await member.add_roles(
-                    jail_role,
-                    reason=f"{history_action} by {actor}: {reason}",
-                )
+            await member.add_roles(
+                jail_role,
+                reason=f"{history_action} by {actor}: {reason}",
+            )
         except discord.HTTPException as exc:
-            return False, f"Failed to update roles for {member.mention}: {exc}", None
+            return False, f"Failed to update roles for {member.mention}: {exc}", None, None
 
         await self.bot.db.upsert_active_jail(
             guild.id,
             member.id,
-            merged_saved,
+            saved_ids,
             expires_at,
             actor.id,
             reason,
@@ -366,24 +545,38 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             duration_label,
             reason,
         )
+        case_id = await self.bot.db.create_case(
+            guild_id=guild.id,
+            module="chatmod",
+            action_type=history_action,
+            target_id=member.id,
+            actor_id=actor.id,
+            duration=duration_label,
+            reason=reason,
+        )
         await log_chat_mod_action(
             guild,
             history_action,
             actor,
             member,
-            f"duration={duration_label}, saved_roles={len(merged_saved)}, reason={reason}",
+            f"saved_roles={len(saved_ids)}, reason={reason}",
+            case_id=case_id,
+            duration=duration_label,
+            db=self.bot.db,
         )
         await self._try_dm_notice(
             member,
             f"Jailed — {guild.name}",
             (
                 f"You have been jailed in **{guild.name}**.\n"
+                f"**Case ID:** `{case_id}`\n"
                 f"**Duration:** `{duration_label}` (expires <t:{expires_at}:R>)\n"
                 f"**Reason:** {reason}"
             ),
-            footer=f"Dhwani • {guild.name}",
+            footer=f"Dhwani • Case {case_id} • {guild.name}",
+            sender=send_error,
         )
-        return True, None, expires_at
+        return True, None, expires_at, case_id
 
     async def _release_jail(
         self,
@@ -392,16 +585,16 @@ class ChatModCog(commands.Cog, name="ChatMod"):
         member: discord.Member,
         actor: discord.Member | discord.ClientUser,
         reason: str,
-    ) -> tuple[bool, str | None, int]:
+    ) -> tuple[bool, str | None, int, str | None]:
         record = await self.bot.db.get_active_jail(guild.id, member.id)
         jail_role_id = await self.bot.db.get_jail_role_id(guild.id)
         jail_role = guild.get_role(jail_role_id) if jail_role_id is not None else None
 
         if record is None and (jail_role is None or jail_role not in member.roles):
-            return False, f"{member.mention} is not currently jailed.", 0
+            return False, f"{member.mention} is not currently jailed.", 0, None
 
         if not guild.me.guild_permissions.manage_roles:
-            return False, "Dhwani needs **Manage Roles** permission.", 0
+            return False, "Dhwani needs **Manage Roles** permission.", 0, None
 
         if jail_role is not None and jail_role in member.roles:
             if guild.me.top_role <= jail_role:
@@ -409,13 +602,14 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                     False,
                     f"Dhwani's highest role must be strictly above {jail_role.mention} to remove it.",
                     0,
+                    None,
                 )
             try:
                 await member.remove_roles(
                     jail_role, reason=f"unjail by {actor}: {reason}"
                 )
             except discord.HTTPException as exc:
-                return False, f"Could not remove {jail_role.mention}: {exc}", 0
+                return False, f"Could not remove {jail_role.mention}: {exc}", 0, None
 
         restored_count = 0
         if record is not None and record.saved_role_ids:
@@ -453,14 +647,36 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             None,
             reason,
         )
+        case_id = await self.bot.db.create_case(
+            guild_id=guild.id,
+            module="chatmod",
+            action_type="unjail",
+            target_id=member.id,
+            actor_id=actor.id,
+            duration=None,
+            reason=reason,
+        )
         await log_chat_mod_action(
             guild,
             "unjail",
             actor,
             member,
             f"restored_roles={restored_count}, reason={reason}",
+            case_id=case_id,
+            db=self.bot.db,
         )
-        return True, None, restored_count
+        await self._try_dm_notice(
+            member,
+            f"Unjailed — {guild.name}",
+            (
+                f"You have been released from jail in **{guild.name}**.\n"
+                f"**Case ID:** `{case_id}`\n"
+                f"**Reason:** {reason}"
+            ),
+            footer=f"Dhwani • Case {case_id} • {guild.name}",
+            sender=send_success,
+        )
+        return True, None, restored_count, case_id
 
     @tasks.loop(seconds=30)
     async def jail_expiry_loop(self) -> None:
@@ -483,9 +699,18 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                     None,
                     "Jail duration expired (member left server).",
                 )
+                await self.bot.db.create_case(
+                    guild_id=rec.guild_id,
+                    module="chatmod",
+                    action_type="unjail",
+                    target_id=rec.user_id,
+                    actor_id=actor.id,
+                    duration=None,
+                    reason="Jail duration expired (member left server).",
+                )
                 continue
 
-            ok, err, _ = await self._release_jail(
+            ok, err, _, _ = await self._release_jail(
                 guild=guild,
                 member=member,
                 actor=actor,
@@ -509,20 +734,29 @@ class ChatModCog(commands.Cog, name="ChatMod"):
 
     @commands.hybrid_command(
         name="warn",
-        description="Warn a member (auto-jails for 4h on 3 active warnings in 24h).",
+        description="Warn a member with a mandatory reason (auto-jails on 3 active warnings in 24h).",
     )
     @commands.guild_only()
-    @app_commands.describe(member="Member to warn.", reason="Reason for the warning.")
+    @app_commands.describe(member="Member to warn.", reason="Mandatory reason for the warning.")
     async def warn(
         self,
         ctx: commands.Context[DhwaniBot],
         member: discord.Member,
         *,
-        reason: str = DEFAULT_REASON,
+        reason: str | None = None,
     ) -> None:
         if not await self._require_chat_mod(ctx) or ctx.guild is None:
             return
         assert isinstance(ctx.author, discord.Member)
+
+        if reason is None or not reason.strip():
+            await send_error(
+                ctx,
+                "Reason Required",
+                "Please provide a reason for the warning.",
+                footer="Dhwani • Chat Moderation",
+            )
+            return
 
         ok, block_reason = await self._can_target_member(ctx.guild, ctx.author, member)
         if not ok:
@@ -534,7 +768,7 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             )
             return
 
-        clean_reason = reason.strip()[:200] or DEFAULT_REASON
+        clean_reason = reason.strip()[:200]
         now = int(time.time())
         warn_id = await self.bot.db.add_chat_warning(
             ctx.guild.id, member.id, ctx.author.id, clean_reason, created_at=now
@@ -548,12 +782,25 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             clean_reason,
             created_at=now,
         )
+        case_id = await self.bot.db.create_case(
+            guild_id=ctx.guild.id,
+            module="chatmod",
+            action_type="warn",
+            target_id=member.id,
+            actor_id=ctx.author.id,
+            duration=None,
+            reason=clean_reason,
+            case_id=warn_id,
+            created_at=now,
+        )
         await log_chat_mod_action(
             ctx.guild,
             "warn",
             ctx.author,
             member,
             f"warn_id={warn_id}, reason={clean_reason}",
+            case_id=case_id,
+            db=self.bot.db,
         )
 
         dm_sent = await self._try_dm_notice(
@@ -561,10 +808,11 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             f"Warning Received — {ctx.guild.name}",
             (
                 f"You received a warning in **{ctx.guild.name}**.\n"
-                f"**Warn ID:** `#{warn_id}`\n"
+                f"**Warn / Case ID:** `#{warn_id}`\n"
                 f"**Reason:** {clean_reason}"
             ),
-            footer=f"Dhwani • {ctx.guild.name}",
+            footer=f"Dhwani • Case {case_id} • {ctx.guild.name}",
+            sender=send_error,
         )
 
         recent_count = await self.bot.db.count_recent_active_warnings(
@@ -572,7 +820,7 @@ class ChatModCog(commands.Cog, name="ChatMod"):
         )
         auto_jail_note = ""
         if recent_count >= AUTO_JAIL_THRESHOLD:
-            jailed, jail_err, expires_at = await self._apply_jail(
+            jailed, jail_err, expires_at, jail_case_id = await self._apply_jail(
                 guild=ctx.guild,
                 member=member,
                 actor=self.bot.user or ctx.author,
@@ -584,12 +832,12 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             if jailed and expires_at is not None:
                 auto_jail_note = (
                     f"\n\n**Auto-Jail Triggered (`{recent_count}` warnings in 24h):** "
-                    f"Jailed for `4h` (expires {format_expiry(expires_at)})."
+                    f"Jailed for `4h` (Case `{jail_case_id}`, expires {format_expiry(expires_at)})."
                 )
             else:
                 auto_jail_note = (
                     f"\n\n**Auto-Jail Triggered (`{recent_count}` warnings in 24h):** "
-                    f"Could not apply jail automatically — {jail_err}"
+                    f"Skipped — {jail_err}"
                 )
 
         dm_note = "User notified via DM." if dm_sent else "User has DMs closed."
@@ -597,25 +845,25 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             ctx,
             "Member Warned",
             (
-                f"Issued warning **`#{warn_id}`** to {member.mention}.\n"
+                f"Issued warning **`#{warn_id}`** (Case `{case_id}`) to {member.mention}.\n"
                 f"**Reason:** {clean_reason}\n"
                 f"**24h Active Warnings:** `{recent_count}/{AUTO_JAIL_THRESHOLD}` • {dm_note}"
                 f"{auto_jail_note}"
             ),
-            footer=f"Dhwani • Staff: {ctx.author.display_name}",
+            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
         name="unwarn",
-        description="Remove an active warning from a member by Warn ID.",
+        description="Remove an active warning from a member by 5-char Warn ID.",
     )
     @commands.guild_only()
-    @app_commands.describe(member="Member to unwarn.", warn_id="Numeric Warn ID to remove.")
+    @app_commands.describe(member="Member to unwarn.", warn_id="5-character Warn ID (e.g. 5AF4J).")
     async def unwarn(
         self,
         ctx: commands.Context[DhwaniBot],
         member: discord.Member,
-        warn_id: int,
+        warn_id: str,
     ) -> None:
         if not await self._require_chat_mod(ctx) or ctx.guild is None:
             return
@@ -631,19 +879,20 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             )
             return
 
+        clean_warn_id = warn_id.strip().lstrip("#").upper()
         removed = await self.bot.db.deactivate_chat_warning(
-            ctx.guild.id, member.id, warn_id
+            ctx.guild.id, member.id, clean_warn_id
         )
         if removed is None:
             await send_error(
                 ctx,
                 "Warning Not Found",
-                f"No active warning **`#{warn_id}`** was found for {member.mention}.",
+                f"No active warning **`#{clean_warn_id}`** was found for {member.mention}.",
                 footer="Dhwani • Chat Moderation",
             )
             return
 
-        history_reason = f"Removed Warn #{warn_id} ({removed.reason})"[:200]
+        history_reason = f"Removed Warn #{removed.id} ({removed.reason})"[:200]
         await self.bot.db.add_chat_punishment_history(
             ctx.guild.id,
             member.id,
@@ -652,18 +901,29 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             None,
             history_reason,
         )
+        case_id = await self.bot.db.create_case(
+            guild_id=ctx.guild.id,
+            module="chatmod",
+            action_type="unwarn",
+            target_id=member.id,
+            actor_id=ctx.author.id,
+            duration=None,
+            reason=history_reason,
+        )
         await log_chat_mod_action(
             ctx.guild,
             "unwarn",
             ctx.author,
             member,
-            f"warn_id={warn_id}",
+            f"warn_id={removed.id}",
+            case_id=case_id,
+            db=self.bot.db,
         )
         await send_success(
             ctx,
             "Warning Removed",
-            f"Deactivated warning **`#{warn_id}`** for {member.mention}.\n**Original Reason:** {removed.reason}",
-            footer=f"Dhwani • Staff: {ctx.author.display_name}",
+            f"Deactivated warning **`#{removed.id}`** for {member.mention}.\n**Case ID:** `{case_id}`\n**Original Reason:** {removed.reason}",
+            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -720,12 +980,12 @@ class ChatModCog(commands.Cog, name="ChatMod"):
 
     @commands.hybrid_command(
         name="mute",
-        description="Timeout a member in chat (defaults to 4h, max 28d).",
+        description="Timeout a member in chat (min 1m, default 4h, max 28d).",
     )
     @commands.guild_only()
     @app_commands.describe(
         member="Member to timeout.",
-        duration="Optional duration (e.g. 10m, 2h, 1d; defaults to 4h).",
+        duration="Optional duration (1m to 28d; defaults to 4h).",
         reason="Optional reason.",
     )
     async def mute(
@@ -774,6 +1034,14 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             default_reason=DEFAULT_REASON,
         )
         assert secs is not None and duration_label is not None
+        if secs < MIN_MUTE_SECONDS:
+            await send_error(
+                ctx,
+                "Duration Too Short",
+                "Minimum mute duration is **1 minute** (`1m`).",
+                footer="Dhwani • Chat Moderation",
+            )
+            return
         if secs > MAX_TIMEOUT_SECONDS:
             await send_error(
                 ctx,
@@ -806,18 +1074,30 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             duration_label,
             clean_reason,
         )
+        case_id = await self.bot.db.create_case(
+            guild_id=ctx.guild.id,
+            module="chatmod",
+            action_type="mute",
+            target_id=member.id,
+            actor_id=ctx.author.id,
+            duration=duration_label,
+            reason=clean_reason,
+        )
         await log_chat_mod_action(
             ctx.guild,
             "mute",
             ctx.author,
             member,
-            f"duration={duration_label}, reason={clean_reason}",
+            clean_reason,
+            case_id=case_id,
+            duration=duration_label,
+            db=self.bot.db,
         )
         await send_error(
             ctx,
             "Member Muted",
-            f"Timed out {member.mention} for `{duration_label}`.\n**Expires:** {format_expiry(expires_at)}\n**Reason:** {clean_reason}",
-            footer=f"Dhwani • Staff: {ctx.author.display_name}",
+            f"Timed out {member.mention} for `{duration_label}`.\n**Case ID:** `{case_id}`\n**Expires:** {format_expiry(expires_at)}\n**Reason:** {clean_reason}",
+            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -878,14 +1158,29 @@ class ChatModCog(commands.Cog, name="ChatMod"):
         await self.bot.db.add_chat_punishment_history(
             ctx.guild.id, member.id, "unmute", ctx.author.id, None, clean_reason
         )
+        case_id = await self.bot.db.create_case(
+            guild_id=ctx.guild.id,
+            module="chatmod",
+            action_type="unmute",
+            target_id=member.id,
+            actor_id=ctx.author.id,
+            duration=None,
+            reason=clean_reason,
+        )
         await log_chat_mod_action(
-            ctx.guild, "unmute", ctx.author, member, clean_reason
+            ctx.guild,
+            "unmute",
+            ctx.author,
+            member,
+            clean_reason,
+            case_id=case_id,
+            db=self.bot.db,
         )
         await send_success(
             ctx,
             "Member Unmuted",
-            f"Removed chat timeout for {member.mention}.\n**Reason:** {clean_reason}",
-            footer=f"Dhwani • Staff: {ctx.author.display_name}",
+            f"Removed chat timeout for {member.mention}.\n**Case ID:** `{case_id}`\n**Reason:** {clean_reason}",
+            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     # ------------------------------------------------------------------
@@ -894,12 +1189,12 @@ class ChatModCog(commands.Cog, name="ChatMod"):
 
     @commands.hybrid_command(
         name="jail",
-        description="Strip removable roles, assign @Jailed, and restore them on expiry (defaults to 4h).",
+        description="Strip removable roles and assign @Jailed (min 1h, default 4h).",
     )
     @commands.guild_only()
     @app_commands.describe(
         member="Member to jail.",
-        duration="Optional duration (e.g. 30m, 4h, 1d; defaults to 4h).",
+        duration="Optional duration (min 1h; defaults to 4h).",
         reason="Optional reason.",
     )
     async def jail(
@@ -932,8 +1227,16 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             default_reason=DEFAULT_REASON,
         )
         assert secs is not None and duration_label is not None
+        if secs < MIN_JAIL_SECONDS:
+            await send_error(
+                ctx,
+                "Duration Too Short",
+                "Minimum jail duration is **1 hour** (`1h`).",
+                footer="Dhwani • Chat Moderation",
+            )
+            return
 
-        jailed, err, expires_at = await self._apply_jail(
+        jailed, err, expires_at, case_id = await self._apply_jail(
             guild=ctx.guild,
             member=member,
             actor=ctx.author,
@@ -942,7 +1245,7 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             reason=clean_reason,
             history_action="jail",
         )
-        if not jailed or expires_at is None:
+        if not jailed or expires_at is None or case_id is None:
             await send_error(
                 ctx,
                 "Jail Failed",
@@ -954,8 +1257,8 @@ class ChatModCog(commands.Cog, name="ChatMod"):
         await send_error(
             ctx,
             "Member Jailed",
-            f"Jailed {member.mention} for `{duration_label}`.\n**Expires:** {format_expiry(expires_at)}\n**Reason:** {clean_reason}",
-            footer=f"Dhwani • Staff: {ctx.author.display_name}",
+            f"Jailed {member.mention} for `{duration_label}`.\n**Case ID:** `{case_id}`\n**Expires:** {format_expiry(expires_at)}\n**Reason:** {clean_reason}",
+            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -986,13 +1289,13 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             return
 
         clean_reason = reason.strip()[:200] or DEFAULT_REASON
-        released, err, restored_count = await self._release_jail(
+        released, err, restored_count, case_id = await self._release_jail(
             guild=ctx.guild,
             member=member,
             actor=ctx.author,
             reason=clean_reason,
         )
-        if not released:
+        if not released or case_id is None:
             await send_error(
                 ctx,
                 "Unjail Failed",
@@ -1004,8 +1307,8 @@ class ChatModCog(commands.Cog, name="ChatMod"):
         await send_success(
             ctx,
             "Member Unjailed",
-            f"Unjailed {member.mention} and restored **{restored_count}** saved role(s).\n**Reason:** {clean_reason}",
-            footer=f"Dhwani • Staff: {ctx.author.display_name}",
+            f"Unjailed {member.mention} and restored **{restored_count}** saved role(s).\n**Case ID:** `{case_id}`\n**Reason:** {clean_reason}",
+            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     # ------------------------------------------------------------------
@@ -1194,6 +1497,7 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             ctx.author,
             channel,
             log_details,
+            db=self.bot.db,
         )
         confirm_msg = await send_success(
             ctx,
@@ -1208,7 +1512,7 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 pass
 
     # ------------------------------------------------------------------
-    # Chat History (?chathistory / ?history)
+    # Chat History (?chathistory / ?history) & Unified Cases (?cases)
     # ------------------------------------------------------------------
 
     @commands.hybrid_command(
@@ -1252,6 +1556,44 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             guild_id=ctx.guild.id,
             records=records,
             formatter=_format_chat_history_lines,
+        )
+        sent = await ctx.send(
+            embed=view.build_embed(),
+            view=view,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        view.message = sent
+
+    @commands.hybrid_command(
+        name="cases",
+        description="Inspect unified Chat & VC moderation cases for a member (Management+).",
+    )
+    @commands.guild_only()
+    @app_commands.describe(member="Member whose received and issued cases to inspect.")
+    async def cases(
+        self, ctx: commands.Context[DhwaniBot], member: discord.Member
+    ) -> None:
+        if not await self._require_management(ctx) or ctx.guild is None:
+            return
+
+        all_cases = await self.bot.db.get_user_cases(
+            ctx.guild.id, member.id, role_filter="all", limit=150
+        )
+        if not all_cases:
+            await send_info(
+                ctx,
+                f"Cases — {member.display_name}",
+                f"No moderation cases found involving {member.mention} in **{ctx.guild.name}**.",
+                footer="Dhwani • Unified Cases",
+            )
+            return
+
+        view = CasesPaginationView(
+            invoker_id=ctx.author.id,
+            member_id=member.id,
+            member_display_name=member.display_name,
+            guild_id=ctx.guild.id,
+            all_cases=all_cases,
         )
         sent = await ctx.send(
             embed=view.build_embed(),
@@ -1311,7 +1653,12 @@ class ChatModCog(commands.Cog, name="ChatMod"):
 
         assert isinstance(ctx.author, (discord.Member, discord.ClientUser))
         await log_chat_mod_action(
-            ctx.guild, "lock", ctx.author, channel, "send_messages=False for @everyone"
+            ctx.guild,
+            "lock",
+            ctx.author,
+            channel,
+            "send_messages=False for @everyone",
+            db=self.bot.db,
         )
         await send_error(
             ctx,
@@ -1367,7 +1714,12 @@ class ChatModCog(commands.Cog, name="ChatMod"):
 
         assert isinstance(ctx.author, (discord.Member, discord.ClientUser))
         await log_chat_mod_action(
-            ctx.guild, "unlock", ctx.author, channel, "send_messages=None for @everyone"
+            ctx.guild,
+            "unlock",
+            ctx.author,
+            channel,
+            "send_messages=None for @everyone",
+            db=self.bot.db,
         )
         await send_success(
             ctx,

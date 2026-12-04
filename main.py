@@ -76,7 +76,48 @@ class DhwaniBot(commands.Bot):
             or "music & vibes | ?help"
         )
         self.tree.on_error = self.on_app_command_error
+        self.tree.interaction_check = self._global_app_setup_check  # type: ignore[method-assign]
+        self.add_check(self._global_setup_check)
         self._register_core_commands()
+
+    async def _global_setup_check(self, ctx: commands.Context[DhwaniBot]) -> bool:
+        """Block guild commands (except ?setup and ?config) until setup_complete is True."""
+        if ctx.guild is None:
+            return True
+        cmd = ctx.command
+        root = (
+            cmd.root_parent.name
+            if (cmd is not None and cmd.root_parent is not None)
+            else (cmd.name if cmd is not None else "")
+        )
+        if root in {"setup", "config"}:
+            return True
+        if await self.db.is_setup_complete(ctx.guild.id):
+            return True
+        raise commands.CheckFailure(
+            "Setup is not complete. A Server Admin must run ?setup before using Dhwani."
+        )
+
+    async def _global_app_setup_check(
+        self, interaction: discord.Interaction
+    ) -> bool:
+        """Mirror the ?setup gatekeeper for slash/app commands."""
+        if interaction.guild is None:
+            return True
+        cmd = interaction.command
+        root_parent = getattr(cmd, "root_parent", None) if cmd is not None else None
+        root = (
+            root_parent.name
+            if root_parent is not None
+            else (cmd.name if cmd is not None else "")
+        )
+        if root in {"setup", "config"}:
+            return True
+        if await self.db.is_setup_complete(interaction.guild.id):
+            return True
+        raise app_commands.CheckFailure(
+            "Setup is not complete. A Server Admin must run ?setup before using Dhwani."
+        )
 
     def _register_core_commands(self) -> None:
         @self.hybrid_command(
@@ -137,12 +178,12 @@ class DhwaniBot(commands.Bot):
                         ),
                     ),
                     (
-                        "Chat Moderation (`?warn`, `?mute`, `?jail`, `?purge`)",
+                        "Chat Moderation & Cases (`?warn`, `?mute`, `?jail`, `?cases`)",
                         (
-                            f"`{primary}warn @user [reason]` • `{primary}unwarn @user <id>` • `{primary}warnings @user`\n"
+                            f"`{primary}warn @user <reason>` • `{primary}unwarn @user <id>` • `{primary}warnings @user`\n"
                             f"`{primary}mute @user [dur] [reason]` • `{primary}unmute` • `{primary}jail` • `{primary}unjail`\n"
                             f"`{primary}purge <1-50>` • `{primary}purge @user <1-50>` • `{primary}purge bots <1-50>` • `{primary}chathistory @user`\n"
-                            f"`{primary}lock` • `{primary}unlock` (Admin+)"
+                            f"`{primary}cases @user` (Management+) • `{primary}lock` • `{primary}unlock` • `{primary}setup` (Admin+)"
                         ),
                     ),
                     (

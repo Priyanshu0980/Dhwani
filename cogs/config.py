@@ -3,13 +3,23 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils.embeds import send_error, send_info, send_neutral, send_success
+from utils.embeds import (
+    error_embed,
+    info_embed,
+    neutral_embed,
+    send_error,
+    send_info,
+    send_neutral,
+    send_success,
+    success_embed,
+)
 from utils.permissions import (
     check_perk_role_safety,
     is_bot_admin,
@@ -156,10 +166,18 @@ class ConfigCog(commands.Cog, name="Config"):
             else "None configured"
         )
 
+        def _fmt_ch(cid: int | None) -> str:
+            if cid is None:
+                return "None configured"
+            ch = guild.get_channel(cid)
+            return ch.mention if ch else f"`Deleted Channel ({cid})`"
+
+        setup_label = "✅ Complete" if settings.setup_complete else "❌ Incomplete (`?setup`)"
+
         await send_info(
             ctx,
             f"Server Configuration — {guild.name}",
-            "Strict hierarchy: **Dhwani > Management > Mod > Binded Perks**",
+            f"Strict hierarchy: **Dhwani > Management > Mod > Binded Perks**\n**Setup Status:** {setup_label}",
             fields=[
                 ("Bot Admins", _format_inline_truncated(admin_items)),
                 ("Management Roles", _format_inline_truncated(mgmt_items)),
@@ -168,6 +186,14 @@ class ConfigCog(commands.Cog, name="Config"):
                 ("VC Mods", _format_inline_truncated(vc_mod_items)),
                 ("Chat Mods", _format_inline_truncated(chat_mod_items)),
                 ("Jail Role", jail_display),
+                (
+                    "Channels",
+                    (
+                        f"**Jail:** {_fmt_ch(settings.jail_channel_id)}\n"
+                        f"**Punishments:** {_fmt_ch(settings.punishment_log_channel_id)}\n"
+                        f"**Mod Logs:** {_fmt_ch(settings.mod_log_channel_id)}"
+                    ),
+                ),
             ],
             footer="Dhwani • Configuration",
         )
@@ -833,6 +859,7 @@ class ConfigCog(commands.Cog, name="Config"):
 
     @config_group.command(
         name="vc-mod",
+        aliases=["vcmod"],
         description="Toggle a VC Mod role, or omit @role to list VC Mod roles.",
     )
     @app_commands.describe(role="Optional role to toggle as a VC Mod role.")
@@ -851,6 +878,7 @@ class ConfigCog(commands.Cog, name="Config"):
 
     @config_group.command(
         name="chat-mod",
+        aliases=["chatmod"],
         description="Toggle a Chat Mod role, or omit @role to list Chat Mod roles.",
     )
     @app_commands.describe(role="Optional role to toggle as a Chat Mod role.")
@@ -924,6 +952,639 @@ class ConfigCog(commands.Cog, name="Config"):
             f"Set {role.mention} as the server's **Jail Role** in **{ctx.guild.name}**.",
             footer="Dhwani • Configuration",
         )
+
+    # ------------------------------------------------------------------
+    # Jail & Log Channel Config Commands (?config jail/punishments/modlogs)
+    # ------------------------------------------------------------------
+
+    async def _handle_channel_config(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        *,
+        label: str,
+        config_cmd: str,
+        channel: discord.TextChannel | None,
+        get_fn,
+        set_fn,
+    ) -> None:
+        if not await self._require_config_access(ctx) or ctx.guild is None:
+            return
+
+        if channel is None:
+            cid = await get_fn(ctx.guild.id)
+            if cid is None:
+                desc = f"No **{label}** channel is configured. Use `?config {config_cmd} #channel` to set one."
+            else:
+                resolved = ctx.guild.get_channel(cid)
+                desc = (
+                    f"Current **{label}** channel: {resolved.mention}"
+                    if resolved
+                    else f"Configured **{label}** channel (`Deleted {cid}`) no longer exists. Set a new one with `?config {config_cmd} #channel`."
+                )
+            await send_info(
+                ctx,
+                f"{label} — {ctx.guild.name}",
+                desc,
+                footer="Dhwani • Configuration",
+            )
+            return
+
+        perms = channel.permissions_for(ctx.guild.me)
+        if not (perms.view_channel and perms.send_messages):
+            await send_error(
+                ctx,
+                "Channel Permission Missing",
+                f"Dhwani needs **View Channel** and **Send Messages** in {channel.mention}.",
+                footer="Dhwani • Configuration",
+            )
+            return
+
+        await set_fn(ctx.guild.id, channel.id)
+        await send_success(
+            ctx,
+            f"{label} Updated",
+            f"Set {channel.mention} as the server's **{label}** in **{ctx.guild.name}**.",
+            footer="Dhwani • Configuration",
+        )
+
+    @config_group.command(
+        name="jail",
+        description="Set the #jail channel, or omit #channel to view the current one.",
+    )
+    @app_commands.describe(channel="Optional text channel used for jailed members.")
+    async def config_jail_channel(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        channel: discord.TextChannel | None = None,
+    ) -> None:
+        await self._handle_channel_config(
+            ctx,
+            label="Jail Channel",
+            config_cmd="jail",
+            channel=channel,
+            get_fn=self.bot.db.get_jail_channel_id,
+            set_fn=self.bot.db.set_jail_channel_id,
+        )
+
+    @config_group.command(
+        name="punishments",
+        description="Set the #punishments log channel, or omit #channel to view it.",
+    )
+    @app_commands.describe(channel="Optional text channel for VC & Chat punishment logs.")
+    async def config_punishments_channel(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        channel: discord.TextChannel | None = None,
+    ) -> None:
+        await self._handle_channel_config(
+            ctx,
+            label="Punishment Log Channel",
+            config_cmd="punishments",
+            channel=channel,
+            get_fn=self.bot.db.get_punishment_log_channel_id,
+            set_fn=self.bot.db.set_punishment_log_channel_id,
+        )
+
+    @config_group.command(
+        name="modlogs",
+        description="Set the #modlogs channel, or omit #channel to view it.",
+    )
+    @app_commands.describe(channel="Optional text channel for role & nickname logs.")
+    async def config_modlogs_channel(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        channel: discord.TextChannel | None = None,
+    ) -> None:
+        await self._handle_channel_config(
+            ctx,
+            label="Mod Log Channel",
+            config_cmd="modlogs",
+            channel=channel,
+            get_fn=self.bot.db.get_mod_log_channel_id,
+            set_fn=self.bot.db.set_mod_log_channel_id,
+        )
+
+    # ------------------------------------------------------------------
+    # Master ?setup Command (Server Owner & Server Admins Only)
+    # ------------------------------------------------------------------
+
+    @commands.hybrid_command(
+        name="setup",
+        description="Inspect Dhwani setup status and auto-create missing roles/channels (Admin only).",
+    )
+    @commands.guild_only()
+    async def setup_command(self, ctx: commands.Context[DhwaniBot]) -> None:
+        if ctx.guild is None:
+            await send_error(
+                ctx, "Server Only", "This command can only be used inside a server."
+            )
+            return
+        if not await is_owner_or_server_admin(self.bot, ctx.guild, ctx.author):
+            await send_error(
+                ctx,
+                "Permission Denied",
+                "Only the **Server Owner** or **Server Administrators** can run `?setup`.",
+                footer="Dhwani • Master Setup",
+            )
+            return
+
+        status = await _collect_setup_status(self.bot, ctx.guild)
+        view = SetupView(bot=self.bot, guild=ctx.guild, invoker_id=ctx.author.id, status=status)
+        sent = await ctx.send(
+            embed=view.build_status_embed(),
+            view=view,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        view.message = sent
+
+
+@dataclass(slots=True)
+class SetupStatus:
+    """Snapshot of the 4 core roles and 3 core channels required for Dhwani setup."""
+
+    mgmt_roles: list[discord.Role]
+    vc_mod_roles: list[discord.Role]
+    chat_mod_roles: list[discord.Role]
+    jail_role: discord.Role | None
+    jail_channel: discord.TextChannel | None
+    punishments_channel: discord.TextChannel | None
+    modlogs_channel: discord.TextChannel | None
+    setup_complete: bool
+
+    @property
+    def all_configured(self) -> bool:
+        return bool(
+            self.mgmt_roles
+            and self.vc_mod_roles
+            and self.chat_mod_roles
+            and self.jail_role is not None
+            and self.jail_channel is not None
+            and self.punishments_channel is not None
+            and self.modlogs_channel is not None
+        )
+
+
+async def _collect_setup_status(
+    bot: DhwaniBot, guild: discord.Guild
+) -> SetupStatus:
+    mgmt_ids = await bot.db.get_management_roles(guild.id)
+    vc_mod_ids = await bot.db.get_vc_mod_roles(guild.id)
+    chat_mod_ids = await bot.db.get_chat_mod_roles(guild.id)
+    jail_role_id = await bot.db.get_jail_role_id(guild.id)
+    jail_ch_id = await bot.db.get_jail_channel_id(guild.id)
+    punish_ch_id = await bot.db.get_punishment_log_channel_id(guild.id)
+    modlog_ch_id = await bot.db.get_mod_log_channel_id(guild.id)
+    setup_complete = await bot.db.is_setup_complete(guild.id)
+
+    def _valid_roles(ids: list[int]) -> list[discord.Role]:
+        return [r for rid in ids if (r := guild.get_role(rid)) is not None]
+
+    def _valid_text_channel(cid: int | None) -> discord.TextChannel | None:
+        if cid is None:
+            return None
+        ch = guild.get_channel(cid)
+        return ch if isinstance(ch, discord.TextChannel) else None
+
+    return SetupStatus(
+        mgmt_roles=_valid_roles(mgmt_ids),
+        vc_mod_roles=_valid_roles(vc_mod_ids),
+        chat_mod_roles=_valid_roles(chat_mod_ids),
+        jail_role=guild.get_role(jail_role_id) if jail_role_id is not None else None,
+        jail_channel=_valid_text_channel(jail_ch_id),
+        punishments_channel=_valid_text_channel(punish_ch_id),
+        modlogs_channel=_valid_text_channel(modlog_ch_id),
+        setup_complete=setup_complete,
+    )
+
+
+class SetupView(discord.ui.View):
+    """Interactive setup status card with Auto-Setup, Manual Complete, and Cancel."""
+
+    def __init__(
+        self,
+        *,
+        bot: DhwaniBot,
+        guild: discord.Guild,
+        invoker_id: int,
+        status: SetupStatus,
+    ) -> None:
+        super().__init__(timeout=120)
+        self.bot = bot
+        self.guild = guild
+        self.invoker_id = invoker_id
+        self.status = status
+        self.message: discord.Message | None = None
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        self.auto_setup_button.disabled = self.status.all_configured
+        self.complete_manual_button.disabled = not self.status.all_configured
+
+    def _disable_all(self) -> None:
+        for child in self.children:
+            if hasattr(child, "disabled"):
+                child.disabled = True  # type: ignore[attr-defined]
+
+    def build_status_embed(self) -> discord.Embed:
+        s = self.status
+
+        def _role_line(label: str, roles: list[discord.Role] | discord.Role | None) -> str:
+            if isinstance(roles, list):
+                if roles:
+                    return f"✅ **{label}:** " + ", ".join(r.mention for r in roles[:4])
+                return f"❌ **{label}:** Missing (`?config ...`)"
+            if roles is not None:
+                return f"✅ **{label}:** {roles.mention}"
+            return f"❌ **{label}:** Missing (`?config jail-role @role`)"
+
+        def _ch_line(label: str, ch: discord.TextChannel | None, cmd: str) -> str:
+            if ch is not None:
+                return f"✅ **{label}:** {ch.mention}"
+            return f"❌ **{label}:** Missing (`?config {cmd} #channel`)"
+
+        roles_block = "\n".join(
+            [
+                _role_line("Management Role", s.mgmt_roles),
+                _role_line("VC Mod Role", s.vc_mod_roles),
+                _role_line("Chat Mod Role", s.chat_mod_roles),
+                _role_line("Jailed Role", s.jail_role),
+            ]
+        )
+        channels_block = "\n".join(
+            [
+                _ch_line("Jail Channel", s.jail_channel, "jail"),
+                _ch_line("Punishments Channel", s.punishments_channel, "punishments"),
+                _ch_line("Mod Logs Channel", s.modlogs_channel, "modlogs"),
+            ]
+        )
+        state_note = (
+            "Setup is currently **complete**."
+            if s.setup_complete
+            else "Setup is **incomplete** — auto-create missing items or configure them manually with `?config`."
+        )
+        return info_embed(
+            f"Dhwani Setup — {self.guild.name}",
+            state_note,
+            fields=[
+                ("4 Core Roles", roles_block),
+                ("3 Core Channels", channels_block),
+            ],
+            footer="Dhwani • Master Setup (120s)",
+            guild_id=self.guild.id,
+        )
+
+    async def _check_invoker(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.invoker_id:
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "Not For You",
+                    f"Only <@{self.invoker_id}> can control this setup prompt.",
+                    guild_id=self.guild.id,
+                ),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return False
+        return True
+
+    async def on_timeout(self) -> None:
+        self._disable_all()
+        if self.message is not None:
+            try:
+                await self.message.edit(
+                    view=self,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException:
+                pass
+
+    @discord.ui.button(
+        label="Auto-Setup Missing Items",
+        style=discord.ButtonStyle.success,
+    )
+    async def auto_setup_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self._check_invoker(interaction):
+            return
+
+        guild = interaction.guild
+        if guild is None:
+            return
+
+        me_perms = guild.me.guild_permissions
+        if not (me_perms.manage_roles and me_perms.manage_channels):
+            self._disable_all()
+            await interaction.response.edit_message(
+                embed=error_embed(
+                    "Bot Missing Permissions",
+                    "Dhwani needs **Manage Roles** and **Manage Channels** permissions for Auto-Setup.",
+                    footer="Dhwani • Master Setup",
+                    guild_id=guild.id,
+                ),
+                view=self,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            self.stop()
+            return
+
+        await interaction.response.defer()
+        status = await _collect_setup_status(self.bot, guild)
+        created_notes: list[str] = []
+
+        try:
+            # 1. Create missing roles (Management > VC Mod > Chat Mod > Jailed).
+            role_tiers: list[tuple[str, discord.Role, bool]] = []
+
+            if status.mgmt_roles:
+                mgmt_role = status.mgmt_roles[0]
+                role_tiers.append(("mgmt", mgmt_role, False))
+            else:
+                mgmt_role = await guild.create_role(
+                    name="Management",
+                    permissions=discord.Permissions.none(),
+                    reason="Dhwani Auto-Setup: Management role",
+                )
+                await self.bot.db.add_management_role(guild.id, mgmt_role.id)
+                role_tiers.append(("mgmt", mgmt_role, True))
+                created_notes.append(f"Created role {mgmt_role.mention} (**Management**)")
+
+            if status.vc_mod_roles:
+                vc_mod_role = status.vc_mod_roles[0]
+                role_tiers.append(("vcmod", vc_mod_role, False))
+            else:
+                vc_mod_role = await guild.create_role(
+                    name="VC Mod",
+                    permissions=discord.Permissions.none(),
+                    reason="Dhwani Auto-Setup: VC Mod role",
+                )
+                await self.bot.db.toggle_vc_mod_role(guild.id, vc_mod_role.id)
+                role_tiers.append(("vcmod", vc_mod_role, True))
+                created_notes.append(f"Created role {vc_mod_role.mention} (**VC Mod**)")
+
+            if status.chat_mod_roles:
+                chat_mod_role = status.chat_mod_roles[0]
+                role_tiers.append(("chatmod", chat_mod_role, False))
+            else:
+                chat_mod_role = await guild.create_role(
+                    name="Chat Mod",
+                    permissions=discord.Permissions.none(),
+                    reason="Dhwani Auto-Setup: Chat Mod role",
+                )
+                await self.bot.db.toggle_chat_mod_role(guild.id, chat_mod_role.id)
+                role_tiers.append(("chatmod", chat_mod_role, True))
+                created_notes.append(f"Created role {chat_mod_role.mention} (**Chat Mod**)")
+
+            if status.jail_role is not None:
+                jail_role = status.jail_role
+                role_tiers.append(("jail", jail_role, False))
+            else:
+                jail_role = await guild.create_role(
+                    name="Jailed",
+                    permissions=discord.Permissions.none(),
+                    reason="Dhwani Auto-Setup: Jailed role",
+                )
+                await self.bot.db.set_jail_role_id(guild.id, jail_role.id)
+                role_tiers.append(("jail", jail_role, True))
+                created_notes.append(f"Created role {jail_role.mention} (**Jailed**)")
+
+            # Position newly created roles strictly below Dhwani in hierarchy order.
+            positions: dict[discord.abc.Snowflake, int] = {}
+            ceiling = guild.me.top_role.position
+            for _, r_obj, was_created in role_tiers:
+                if not was_created:
+                    ceiling = min(ceiling, r_obj.position)
+                else:
+                    target_pos = max(1, ceiling - 1)
+                    positions[r_obj] = target_pos
+                    ceiling = target_pos
+
+            if positions:
+                try:
+                    await guild.edit_role_positions(
+                        positions=positions,
+                        reason="Dhwani Auto-Setup: align role hierarchy",
+                    )
+                except discord.HTTPException:
+                    logger.warning(
+                        "Could not reorder newly created setup roles in guild %s.",
+                        guild.id,
+                        exc_info=True,
+                    )
+
+            # Collect all configured staff roles for private channel overwrites.
+            fresh_status = await _collect_setup_status(self.bot, guild)
+            staff_roles = list(
+                {
+                    r.id: r
+                    for r in (
+                        fresh_status.mgmt_roles
+                        + fresh_status.vc_mod_roles
+                        + fresh_status.chat_mod_roles
+                    )
+                }.values()
+            )
+
+            # 2. Create missing category & channels (#jail, #punishments, #modlogs).
+            category: discord.CategoryChannel | None = discord.utils.find(
+                lambda c: c.name.lower() in {"dhwani logs / moderation", "dhwani moderation"},
+                guild.categories,
+            )
+            if category is None and (
+                fresh_status.jail_channel is None
+                or fresh_status.punishments_channel is None
+                or fresh_status.modlogs_channel is None
+            ):
+                category = await guild.create_category(
+                    name="Dhwani Logs / Moderation",
+                    reason="Dhwani Auto-Setup: moderation category",
+                )
+                created_notes.append(f"Created category **{category.name}**")
+
+            staff_only_overwrites: dict[
+                discord.Role | discord.Member, discord.PermissionOverwrite
+            ] = {
+                guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                guild.me: discord.PermissionOverwrite(
+                    view_channel=True,
+                    send_messages=True,
+                    embed_links=True,
+                    read_message_history=True,
+                ),
+            }
+            for s_role in staff_roles:
+                staff_only_overwrites[s_role] = discord.PermissionOverwrite(
+                    view_channel=True,
+                    read_message_history=True,
+                )
+
+            if fresh_status.punishments_channel is not None:
+                punishments_ch = fresh_status.punishments_channel
+            else:
+                punishments_ch = await guild.create_text_channel(
+                    name="punishments",
+                    category=category,
+                    overwrites=staff_only_overwrites,
+                    reason="Dhwani Auto-Setup: punishment logs channel",
+                )
+                await self.bot.db.set_punishment_log_channel_id(
+                    guild.id, punishments_ch.id
+                )
+                created_notes.append(f"Created channel {punishments_ch.mention}")
+
+            if fresh_status.modlogs_channel is not None:
+                modlogs_ch = fresh_status.modlogs_channel
+            else:
+                modlogs_ch = await guild.create_text_channel(
+                    name="modlogs",
+                    category=category,
+                    overwrites=staff_only_overwrites,
+                    reason="Dhwani Auto-Setup: mod logs channel",
+                )
+                await self.bot.db.set_mod_log_channel_id(guild.id, modlogs_ch.id)
+                created_notes.append(f"Created channel {modlogs_ch.mention}")
+
+            if fresh_status.jail_channel is not None:
+                jail_ch = fresh_status.jail_channel
+            else:
+                jail_overwrites = dict(staff_only_overwrites)
+                jail_overwrites[jail_role] = discord.PermissionOverwrite(
+                    view_channel=True,
+                    send_messages=True,
+                    read_message_history=True,
+                )
+                jail_ch = await guild.create_text_channel(
+                    name="jail",
+                    category=category,
+                    overwrites=jail_overwrites,
+                    reason="Dhwani Auto-Setup: jail channel",
+                )
+                await self.bot.db.set_jail_channel_id(guild.id, jail_ch.id)
+                created_notes.append(f"Created channel {jail_ch.mention}")
+
+            # 3. Ensure @Jailed can view/talk in #jail and cannot view existing public channels.
+            try:
+                await jail_ch.set_permissions(
+                    jail_role,
+                    view_channel=True,
+                    send_messages=True,
+                    read_message_history=True,
+                    reason="Dhwani Auto-Setup: allow @Jailed in #jail",
+                )
+            except discord.HTTPException:
+                pass
+
+            excluded_ids = {jail_ch.id, punishments_ch.id, modlogs_ch.id}
+            hidden_count = 0
+            for ch in guild.channels:
+                if isinstance(ch, discord.CategoryChannel) or ch.id in excluded_ids:
+                    continue
+                if ch.permissions_for(guild.default_role).view_channel:
+                    try:
+                        await ch.set_permissions(
+                            jail_role,
+                            view_channel=False,
+                            reason="Dhwani Auto-Setup: hide public channel from @Jailed",
+                        )
+                        hidden_count += 1
+                    except discord.HTTPException:
+                        pass
+
+            created_notes.append(
+                f"Configured {jail_role.mention} isolation across **{hidden_count}** public channel(s)"
+            )
+
+            await self.bot.db.set_setup_complete(guild.id, True)
+            self.status = await _collect_setup_status(self.bot, guild)
+            self._disable_all()
+            await interaction.edit_original_response(
+                embed=success_embed(
+                    "Auto-Setup Complete",
+                    (
+                        f"**{guild.name}** is now configured and ready to use **Dhwani**!\n\n"
+                        + "\n".join(f"• {line}" for line in created_notes)
+                    ),
+                    footer="Dhwani • Master Setup",
+                    guild_id=guild.id,
+                ),
+                view=self,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            self.stop()
+        except discord.HTTPException as exc:
+            self._disable_all()
+            await interaction.edit_original_response(
+                embed=error_embed(
+                    "Auto-Setup Failed",
+                    f"Encountered a Discord error during setup: {exc}",
+                    footer="Dhwani • Master Setup",
+                    guild_id=guild.id,
+                ),
+                view=self,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            self.stop()
+
+    @discord.ui.button(
+        label="Complete Setup Manually",
+        style=discord.ButtonStyle.primary,
+    )
+    async def complete_manual_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self._check_invoker(interaction):
+            return
+        guild = interaction.guild
+        if guild is None:
+            return
+
+        fresh = await _collect_setup_status(self.bot, guild)
+        if not fresh.all_configured:
+            self.status = fresh
+            self._sync_buttons()
+            await interaction.response.edit_message(
+                embed=self.build_status_embed(),
+                view=self,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await self.bot.db.set_setup_complete(guild.id, True)
+        self.status = await _collect_setup_status(self.bot, guild)
+        self._disable_all()
+        await interaction.response.edit_message(
+            embed=success_embed(
+                "Setup Completed",
+                f"All 4 core roles and 3 core channels are verified. **Dhwani** is now unlocked in **{guild.name}**!",
+                footer="Dhwani • Master Setup",
+                guild_id=guild.id,
+            ),
+            view=self,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        self.stop()
+
+    @discord.ui.button(
+        label="Cancel",
+        style=discord.ButtonStyle.danger,
+    )
+    async def cancel_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self._check_invoker(interaction):
+            return
+        self._disable_all()
+        await interaction.response.edit_message(
+            embed=neutral_embed(
+                "Setup Cancelled",
+                "No setup changes were finalized. Run `?setup` again whenever you're ready.",
+                footer="Dhwani • Master Setup",
+                guild_id=self.guild.id,
+            ),
+            view=self,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        self.stop()
 
 
 async def setup(bot: DhwaniBot) -> None:

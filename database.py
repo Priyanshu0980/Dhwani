@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+import secrets
+import string
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 import aiosqlite
 
@@ -18,6 +21,45 @@ DEFAULT_PREFIX = "?"
 MAX_CUSTOM_PREFIXES = 2  # Plus permanent '?' = 3 total max.
 MAX_USER_MEMORY_FACTS = 8
 MAX_AFK_PINGS_PER_SESSION = 25
+
+ID_ALPHABET = string.ascii_uppercase + string.digits
+ID_LENGTH = 5
+_ALLOWED_ID_TARGETS: dict[str, set[str]] = {
+    "cases": {"case_id"},
+    "chat_warnings": {"id"},
+}
+
+
+async def generate_unique_id(
+    conn: aiosqlite.Connection,
+    table: str,
+    column: str,
+    *,
+    extra_checks: tuple[tuple[str, str], ...] = (),
+) -> str:
+    """Generate a unique 5-char uppercase alphanumeric ID guaranteed absent in table.column."""
+    if column not in _ALLOWED_ID_TARGETS.get(table, set()):
+        raise ValueError(f"Unsupported ID target: {table}.{column}")
+    checks: list[tuple[str, str]] = [(table, column)]
+    for t, c in extra_checks:
+        if c not in _ALLOWED_ID_TARGETS.get(t, set()):
+            raise ValueError(f"Unsupported ID target: {t}.{c}")
+        if (t, c) != (table, column):
+            checks.append((t, c))
+
+    while True:
+        candidate = "".join(secrets.choice(ID_ALPHABET) for _ in range(ID_LENGTH))
+        collision = False
+        for tbl, col in checks:
+            async with conn.execute(
+                f"SELECT 1 FROM {tbl} WHERE {col} = ? LIMIT 1",
+                (candidate,),
+            ) as cursor:
+                if (await cursor.fetchone()) is not None:
+                    collision = True
+                    break
+        if not collision:
+            return candidate
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,13 +131,28 @@ class VcHistoryRecord:
 class ChatWarningRecord:
     """Persistent warning record for a guild member."""
 
-    id: int
+    id: str
     guild_id: int
     user_id: int
     actor_id: int
     reason: str
     created_at: int
     active: bool
+
+
+@dataclass(frozen=True, slots=True)
+class CaseRecord:
+    """Unified moderation case across Chat Mod and VC Mod."""
+
+    case_id: str
+    guild_id: int
+    module: str
+    action_type: str
+    target_id: int
+    actor_id: int
+    duration: str | None
+    reason: str
+    created_at: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +198,10 @@ class GuildSettings:
     proactive_enabled: bool = False
     role_log_channel_id: int | None = None
     jail_role_id: int | None = None
+    setup_complete: bool = False
+    jail_channel_id: int | None = None
+    punishment_log_channel_id: int | None = None
+    mod_log_channel_id: int | None = None
 
 
 class Database:
@@ -152,6 +213,7 @@ class Database:
         self._conn: aiosqlite.Connection | None = None
         self._prefix_cache: dict[int, list[str]] = {}
         self._branding_cache: dict[int, GuildBranding] = {}
+        self._setup_complete_cache: dict[int, bool] = {}
 
     @property
     def conn(self) -> aiosqlite.Connection:
@@ -177,6 +239,7 @@ class Database:
             self._conn = None
             self._prefix_cache.clear()
             self._branding_cache.clear()
+            self._setup_complete_cache.clear()
             logger.info("Dhwani database connection closed.")
 
     async def _create_tables(self) -> None:
@@ -225,9 +288,13 @@ class Database:
             );
 
             CREATE TABLE IF NOT EXISTS guild_settings (
-                guild_id            INTEGER PRIMARY KEY,
-                role_log_channel_id INTEGER DEFAULT NULL,
-                jail_role_id        INTEGER DEFAULT NULL
+                guild_id                  INTEGER PRIMARY KEY,
+                role_log_channel_id       INTEGER DEFAULT NULL,
+                jail_role_id              INTEGER DEFAULT NULL,
+                setup_complete            INTEGER NOT NULL DEFAULT 0,
+                jail_channel_id           INTEGER DEFAULT NULL,
+                punishment_log_channel_id INTEGER DEFAULT NULL,
+                mod_log_channel_id        INTEGER DEFAULT NULL
             );
 
             CREATE TABLE IF NOT EXISTS vc_mod_roles (
@@ -326,7 +393,7 @@ class Database:
             );
 
             CREATE TABLE IF NOT EXISTS chat_warnings (
-                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                id         TEXT PRIMARY KEY,
                 guild_id   INTEGER NOT NULL,
                 user_id    INTEGER NOT NULL,
                 actor_id   INTEGER NOT NULL,
@@ -334,6 +401,23 @@ class Database:
                 created_at INTEGER NOT NULL,
                 active     INTEGER NOT NULL DEFAULT 1
             );
+
+            CREATE TABLE IF NOT EXISTS cases (
+                case_id     TEXT PRIMARY KEY,
+                guild_id    INTEGER NOT NULL,
+                module      TEXT NOT NULL,
+                action_type TEXT NOT NULL,
+                target_id   INTEGER NOT NULL,
+                actor_id    INTEGER NOT NULL,
+                duration    TEXT DEFAULT NULL,
+                reason      TEXT NOT NULL,
+                created_at  INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_cases_guild_target
+                ON cases (guild_id, target_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_cases_guild_actor
+                ON cases (guild_id, actor_id, created_at DESC);
 
             CREATE TABLE IF NOT EXISTS active_jails (
                 guild_id       INTEGER NOT NULL,
@@ -397,9 +481,59 @@ class Database:
 
         async with self.conn.execute("PRAGMA table_info(guild_settings)") as cursor:
             guild_settings_cols = {row[1] for row in await cursor.fetchall()}
-        if "jail_role_id" not in guild_settings_cols:
+        for col_name, col_def in (
+            ("jail_role_id", "INTEGER DEFAULT NULL"),
+            ("setup_complete", "INTEGER NOT NULL DEFAULT 0"),
+            ("jail_channel_id", "INTEGER DEFAULT NULL"),
+            ("punishment_log_channel_id", "INTEGER DEFAULT NULL"),
+            ("mod_log_channel_id", "INTEGER DEFAULT NULL"),
+        ):
+            if col_name not in guild_settings_cols:
+                await self.conn.execute(
+                    f"ALTER TABLE guild_settings ADD COLUMN {col_name} {col_def}"
+                )
+
+        # Migrate legacy integer chat_warnings.id to 5-character TEXT PRIMARY KEY.
+        async with self.conn.execute("PRAGMA table_info(chat_warnings)") as cursor:
+            cw_info = {str(row[1]): str(row[2]).upper() for row in await cursor.fetchall()}
+        if cw_info.get("id", "TEXT") != "TEXT":
+            logger.info("Migrating chat_warnings.id from INTEGER to 5-char TEXT.")
             await self.conn.execute(
-                "ALTER TABLE guild_settings ADD COLUMN jail_role_id INTEGER DEFAULT NULL"
+                """
+                CREATE TABLE chat_warnings_new (
+                    id         TEXT PRIMARY KEY,
+                    guild_id   INTEGER NOT NULL,
+                    user_id    INTEGER NOT NULL,
+                    actor_id   INTEGER NOT NULL,
+                    reason     TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    active     INTEGER NOT NULL DEFAULT 1
+                )
+                """
+            )
+            async with self.conn.execute(
+                "SELECT guild_id, user_id, actor_id, reason, created_at, active FROM chat_warnings ORDER BY id ASC"
+            ) as cursor:
+                legacy_rows = await cursor.fetchall()
+            used_ids: set[str] = set()
+            for r in legacy_rows:
+                while True:
+                    new_id = await generate_unique_id(
+                        self.conn, "cases", "case_id"
+                    )
+                    if new_id not in used_ids:
+                        used_ids.add(new_id)
+                        break
+                await self.conn.execute(
+                    """
+                    INSERT INTO chat_warnings_new (id, guild_id, user_id, actor_id, reason, created_at, active)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (new_id, r[0], r[1], r[2], r[3], r[4], r[5]),
+                )
+            await self.conn.execute("DROP TABLE chat_warnings")
+            await self.conn.execute(
+                "ALTER TABLE chat_warnings_new RENAME TO chat_warnings"
             )
 
         await self.conn.commit()
@@ -828,15 +962,88 @@ class Database:
     async def set_jail_role_id(
         self, guild_id: int, role_id: int | None
     ) -> None:
+        await self._set_guild_setting_col(guild_id, "jail_role_id", role_id)
+
+    async def _get_guild_setting_col(self, guild_id: int, column: str) -> int | None:
+        if column not in {
+            "role_log_channel_id",
+            "jail_role_id",
+            "setup_complete",
+            "jail_channel_id",
+            "punishment_log_channel_id",
+            "mod_log_channel_id",
+        }:
+            raise ValueError(f"Unsupported guild_settings column: {column}")
+        async with self.conn.execute(
+            f"SELECT {column} FROM guild_settings WHERE guild_id = ? LIMIT 1",
+            (guild_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None or row[0] is None:
+            return None
+        return int(row[0])
+
+    async def _set_guild_setting_col(
+        self, guild_id: int, column: str, value: int | None
+    ) -> None:
+        if column not in {
+            "role_log_channel_id",
+            "jail_role_id",
+            "setup_complete",
+            "jail_channel_id",
+            "punishment_log_channel_id",
+            "mod_log_channel_id",
+        }:
+            raise ValueError(f"Unsupported guild_settings column: {column}")
         await self.conn.execute(
-            """
-            INSERT INTO guild_settings (guild_id, jail_role_id)
+            f"""
+            INSERT INTO guild_settings (guild_id, {column})
             VALUES (?, ?)
-            ON CONFLICT(guild_id) DO UPDATE SET jail_role_id = excluded.jail_role_id
+            ON CONFLICT(guild_id) DO UPDATE SET {column} = excluded.{column}
             """,
-            (guild_id, role_id),
+            (guild_id, value),
         )
         await self.conn.commit()
+
+    async def is_setup_complete(self, guild_id: int) -> bool:
+        if guild_id in self._setup_complete_cache:
+            return self._setup_complete_cache[guild_id]
+        val = await self._get_guild_setting_col(guild_id, "setup_complete")
+        done = bool(val)
+        self._setup_complete_cache[guild_id] = done
+        return done
+
+    async def set_setup_complete(self, guild_id: int, complete: bool) -> None:
+        await self._set_guild_setting_col(
+            guild_id, "setup_complete", 1 if complete else 0
+        )
+        self._setup_complete_cache[guild_id] = bool(complete)
+
+    async def get_jail_channel_id(self, guild_id: int) -> int | None:
+        return await self._get_guild_setting_col(guild_id, "jail_channel_id")
+
+    async def set_jail_channel_id(
+        self, guild_id: int, channel_id: int | None
+    ) -> None:
+        await self._set_guild_setting_col(guild_id, "jail_channel_id", channel_id)
+
+    async def get_punishment_log_channel_id(self, guild_id: int) -> int | None:
+        return await self._get_guild_setting_col(guild_id, "punishment_log_channel_id")
+
+    async def set_punishment_log_channel_id(
+        self, guild_id: int, channel_id: int | None
+    ) -> None:
+        await self._set_guild_setting_col(
+            guild_id, "punishment_log_channel_id", channel_id
+        )
+
+    async def get_mod_log_channel_id(self, guild_id: int) -> int | None:
+        return await self._get_guild_setting_col(guild_id, "mod_log_channel_id")
+
+    async def set_mod_log_channel_id(
+        self, guild_id: int, channel_id: int | None
+    ) -> None:
+        await self._set_guild_setting_col(guild_id, "mod_log_channel_id", channel_id)
 
     # ------------------------------------------------------------------
     # VC Mod & Chat Mod Role Tiers
@@ -1531,49 +1738,74 @@ class Database:
     # Chat Moderation (Warnings, Active Jails, History)
     # ------------------------------------------------------------------
 
+    async def generate_unique_id(
+        self,
+        table: str = "cases",
+        column: str = "case_id",
+        *,
+        extra_checks: tuple[tuple[str, str], ...] = (),
+    ) -> str:
+        """Generate a unique 5-char uppercase alphanumeric ID on this database."""
+        return await generate_unique_id(
+            self.conn, table, column, extra_checks=extra_checks
+        )
+
     async def add_chat_warning(
         self,
         guild_id: int,
         user_id: int,
         actor_id: int,
         reason: str,
+        *,
+        warn_id: str | None = None,
         created_at: int | None = None,
-    ) -> int:
+    ) -> str:
         ts = created_at if created_at is not None else int(time.time())
-        cursor = await self.conn.execute(
+        resolved_id = (
+            warn_id.strip().upper()
+            if warn_id
+            else await generate_unique_id(
+                self.conn,
+                "chat_warnings",
+                "id",
+                extra_checks=(("cases", "case_id"),),
+            )
+        )
+        await self.conn.execute(
             """
-            INSERT INTO chat_warnings (guild_id, user_id, actor_id, reason, created_at, active)
-            VALUES (?, ?, ?, ?, ?, 1)
+            INSERT INTO chat_warnings (id, guild_id, user_id, actor_id, reason, created_at, active)
+            VALUES (?, ?, ?, ?, ?, ?, 1)
             """,
-            (guild_id, user_id, actor_id, reason, ts),
+            (resolved_id, guild_id, user_id, actor_id, reason, ts),
         )
         await self.conn.commit()
-        assert cursor.lastrowid is not None
-        return int(cursor.lastrowid)
+        return resolved_id
 
     async def deactivate_chat_warning(
-        self, guild_id: int, user_id: int, warn_id: int
+        self, guild_id: int, user_id: int, warn_id: str
     ) -> ChatWarningRecord | None:
+        clean_id = warn_id.strip().upper()
         async with self.conn.execute(
             """
             SELECT id, guild_id, user_id, actor_id, reason, created_at, active
             FROM chat_warnings
-            WHERE id = ? AND guild_id = ? AND user_id = ? AND active = 1
+            WHERE UPPER(id) = ? AND guild_id = ? AND user_id = ? AND active = 1
             LIMIT 1
             """,
-            (warn_id, guild_id, user_id),
+            (clean_id, guild_id, user_id),
         ) as cursor:
             row = await cursor.fetchone()
         if row is None:
             return None
 
+        actual_id = str(row[0])
         await self.conn.execute(
             "UPDATE chat_warnings SET active = 0 WHERE id = ? AND guild_id = ? AND user_id = ?",
-            (warn_id, guild_id, user_id),
+            (actual_id, guild_id, user_id),
         )
         await self.conn.commit()
         return ChatWarningRecord(
-            id=int(row[0]),
+            id=actual_id,
             guild_id=int(row[1]),
             user_id=int(row[2]),
             actor_id=int(row[3]),
@@ -1590,7 +1822,7 @@ class Database:
             SELECT id, guild_id, user_id, actor_id, reason, created_at, active
             FROM chat_warnings
             WHERE guild_id = ? AND user_id = ? AND active = 1
-            ORDER BY id DESC
+            ORDER BY created_at DESC, rowid DESC
             LIMIT ?
             """,
             (guild_id, user_id, limit),
@@ -1598,7 +1830,7 @@ class Database:
             rows = await cursor.fetchall()
         return [
             ChatWarningRecord(
-                id=int(r[0]),
+                id=str(r[0]),
                 guild_id=int(r[1]),
                 user_id=int(r[2]),
                 actor_id=int(r[3]),
@@ -1754,6 +1986,99 @@ class Database:
         ]
 
     # ------------------------------------------------------------------
+    # Unified Cases (?cases @user)
+    # ------------------------------------------------------------------
+
+    async def create_case(
+        self,
+        *,
+        guild_id: int,
+        module: str,
+        action_type: str,
+        target_id: int,
+        actor_id: int,
+        duration: str | None,
+        reason: str,
+        case_id: str | None = None,
+        created_at: int | None = None,
+    ) -> str:
+        ts = created_at if created_at is not None else int(time.time())
+        resolved_id = (
+            case_id.strip().upper()
+            if case_id
+            else await generate_unique_id(
+                self.conn,
+                "cases",
+                "case_id",
+                extra_checks=(("chat_warnings", "id"),),
+            )
+        )
+        await self.conn.execute(
+            """
+            INSERT INTO cases (
+                case_id, guild_id, module, action_type, target_id, actor_id, duration, reason, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                resolved_id,
+                guild_id,
+                module,
+                action_type,
+                target_id,
+                actor_id,
+                duration,
+                reason,
+                ts,
+            ),
+        )
+        await self.conn.commit()
+        return resolved_id
+
+    async def get_user_cases(
+        self,
+        guild_id: int,
+        user_id: int,
+        *,
+        role_filter: Literal["all", "received", "issued"] = "all",
+        limit: int = 150,
+    ) -> list[CaseRecord]:
+        if role_filter == "received":
+            where_clause = "guild_id = ? AND target_id = ?"
+            params: tuple[int, ...] = (guild_id, user_id, limit)
+        elif role_filter == "issued":
+            where_clause = "guild_id = ? AND actor_id = ?"
+            params = (guild_id, user_id, limit)
+        else:
+            where_clause = "guild_id = ? AND (target_id = ? OR actor_id = ?)"
+            params = (guild_id, user_id, user_id, limit)
+
+        async with self.conn.execute(
+            f"""
+            SELECT case_id, guild_id, module, action_type, target_id, actor_id, duration, reason, created_at
+            FROM cases
+            WHERE {where_clause}
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT ?
+            """,
+            params,
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            CaseRecord(
+                case_id=str(r[0]),
+                guild_id=int(r[1]),
+                module=str(r[2]),
+                action_type=str(r[3]),
+                target_id=int(r[4]),
+                actor_id=int(r[5]),
+                duration=str(r[6]) if r[6] is not None else None,
+                reason=str(r[7]),
+                created_at=int(r[8]),
+            )
+            for r in rows
+        ]
+
+    # ------------------------------------------------------------------
     # Aggregate Snapshot
     # ------------------------------------------------------------------
 
@@ -1772,4 +2097,8 @@ class Database:
             proactive_enabled=await self.is_proactive_enabled(guild_id),
             role_log_channel_id=await self.get_role_log_channel_id(guild_id),
             jail_role_id=await self.get_jail_role_id(guild_id),
+            setup_complete=await self.is_setup_complete(guild_id),
+            jail_channel_id=await self.get_jail_channel_id(guild_id),
+            punishment_log_channel_id=await self.get_punishment_log_channel_id(guild_id),
+            mod_log_channel_id=await self.get_mod_log_channel_id(guild_id),
         )

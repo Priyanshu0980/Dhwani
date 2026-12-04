@@ -1,4 +1,4 @@
-"""Future-proof role audit logging hook for Dhwani."""
+"""Audit logging hooks for Dhwani (#punishments and #modlogs)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Sequence
 
 import discord
 
-from utils.embeds import send_info
+from utils.embeds import send_error, send_info, send_success
 
 if TYPE_CHECKING:
     from database import Database
@@ -16,11 +16,74 @@ logger = logging.getLogger("dhwani.logging_hooks")
 
 _logging_db: Database | None = None
 
+_PUNISHMENT_LIFT_ACTIONS = frozenset(
+    {"unwarn", "unmute", "unjail", "vcunmute", "vcundeaf", "vcunban", "auto-unmute", "auto-undeaf"}
+)
+_PUNISHMENT_ACTIONS = frozenset(
+    {
+        "warn",
+        "unwarn",
+        "mute",
+        "unmute",
+        "jail",
+        "unjail",
+        "auto-jail",
+        "vcmute",
+        "vcunmute",
+        "vcdeaf",
+        "vcundeaf",
+        "vcban",
+        "vcunban",
+        "vcdc",
+        "vcbomb",
+        "auto-unmute",
+        "auto-undeaf",
+    }
+)
+
 
 def register_logging_db(db: Database | None) -> None:
-    """Register the active Database instance for role audit logging."""
+    """Register the active Database instance for audit logging."""
     global _logging_db
     _logging_db = db
+
+
+def _format_target(target: discord.abc.User | discord.abc.GuildChannel | None) -> str:
+    if target is None:
+        return "N/A"
+    mention = getattr(target, "mention", None)
+    tid = getattr(target, "id", None)
+    if mention and tid:
+        return f"{mention} (`{tid}`)"
+    return f"`{tid}`" if tid else str(target)
+
+
+async def _resolve_mod_log_channel(
+    guild: discord.Guild, db: Database | None
+) -> discord.abc.Messageable | None:
+    active_db = db or _logging_db
+    if active_db is None:
+        return None
+    channel_id = await active_db.get_mod_log_channel_id(guild.id)
+    if channel_id is None:
+        channel_id = await active_db.get_role_log_channel_id(guild.id)
+    if channel_id is None:
+        return None
+    channel = guild.get_channel(channel_id)
+    return channel if isinstance(channel, discord.abc.Messageable) else None
+
+
+async def _resolve_punishment_log_channel(
+    guild: discord.Guild, db: Database | None
+) -> discord.abc.Messageable | None:
+    active_db = db or _logging_db
+    if active_db is None:
+        return None
+    channel_id = await active_db.get_punishment_log_channel_id(guild.id)
+    if channel_id is None:
+        return None
+    channel = guild.get_channel(channel_id)
+    return channel if isinstance(channel, discord.abc.Messageable) else None
 
 
 async def log_role_action(
@@ -33,20 +96,12 @@ async def log_role_action(
     *,
     db: Database | None = None,
 ) -> None:
-    """Send a Blue audit card to role_log_channel_id if configured; otherwise no-op."""
+    """Send a Blue audit card to mod_log_channel_id when roles change."""
     if not added_roles and not removed_roles:
         return
 
-    active_db = db or _logging_db
-    if active_db is None:
-        return
-
-    channel_id = await active_db.get_role_log_channel_id(guild.id)
-    if channel_id is None:
-        return
-
-    channel = guild.get_channel(channel_id)
-    if not isinstance(channel, discord.abc.Messageable):
+    channel = await _resolve_mod_log_channel(guild, db)
+    if channel is None:
         return
 
     fields: list[tuple[str, str]] = [
@@ -65,12 +120,109 @@ async def log_role_action(
             "Role Action Logged",
             f"Updated roles for {target.mention} in **{guild.name}**.",
             fields=fields,
-            footer="Dhwani • Role Audit Log",
+            footer="Dhwani • Mod Log",
         )
     except discord.HTTPException:
         logger.debug(
-            "Could not send role audit log to channel %s in guild %s.",
-            channel_id,
+            "Could not send role audit log in guild %s.",
+            guild.id,
+            exc_info=True,
+        )
+
+
+async def log_nick_action(
+    guild: discord.Guild,
+    actor: discord.Member,
+    target: discord.Member,
+    old_nick: str | None,
+    new_nick: str | None,
+    *,
+    db: Database | None = None,
+) -> None:
+    """Send a nickname change log card to mod_log_channel_id."""
+    channel = await _resolve_mod_log_channel(guild, db)
+    if channel is None:
+        return
+
+    before_label = f"`{old_nick}`" if old_nick else f"*(None — `{target.name}`)*"
+    after_label = f"`{new_nick}`" if new_nick else f"*(Reset — `{target.name}`)*"
+    try:
+        await send_info(
+            channel,
+            "Nickname Updated",
+            f"Changed nickname for {target.mention} in **{guild.name}**.",
+            fields=[
+                ("Moderator", f"{actor.mention} (`{actor.id}`)"),
+                ("Target", f"{target.mention} (`{target.id}`)"),
+                ("Before", before_label),
+                ("After", after_label),
+            ],
+            footer="Dhwani • Mod Log",
+        )
+    except discord.HTTPException:
+        logger.debug(
+            "Could not send nickname log in guild %s.",
+            guild.id,
+            exc_info=True,
+        )
+
+
+async def _send_punishment_card(
+    guild: discord.Guild,
+    *,
+    module: str,
+    action: str,
+    actor: discord.abc.User,
+    target: discord.abc.User | discord.abc.GuildChannel | None,
+    case_id: str | None = None,
+    duration: str | None = None,
+    details: str = "",
+    db: Database | None = None,
+) -> None:
+    is_punishment = bool(case_id) or action.lower() in _PUNISHMENT_ACTIONS
+    channel = (
+        await _resolve_punishment_log_channel(guild, db)
+        if is_punishment
+        else await _resolve_mod_log_channel(guild, db)
+    )
+    if channel is None:
+        return
+
+    fields: list[tuple[str, str]] = []
+    if case_id:
+        fields.append(("Case ID", f"`{case_id}`"))
+    fields.append(("Module", module))
+    fields.append(("Action", f"`{action.upper()}`"))
+    fields.append(("Moderator", f"{actor.mention} (`{actor.id}`)"))
+    fields.append(("Target", _format_target(target)))
+    if duration:
+        fields.append(("Duration", f"`{duration}`"))
+    if details:
+        fields.append(("Details", details[:1000]))
+
+    sender = (
+        send_success
+        if action.lower() in _PUNISHMENT_LIFT_ACTIONS
+        else (send_error if is_punishment else send_info)
+    )
+    title = (
+        f"Punishment Log — {action.upper()}"
+        if is_punishment
+        else f"Moderation Log — {action.upper()}"
+    )
+    try:
+        await sender(
+            channel,
+            title,
+            f"Logged `{action}` action in **{guild.name}**.",
+            fields=fields,
+            footer=f"Dhwani • {module} Log",
+        )
+    except discord.HTTPException:
+        logger.debug(
+            "Could not send %s log card for action %s in guild %s.",
+            module,
+            action,
             guild.id,
             exc_info=True,
         )
@@ -83,9 +235,11 @@ async def log_vc_action(
     target: discord.Member | discord.abc.GuildChannel | None = None,
     details: str = "",
     *,
+    case_id: str | None = None,
+    duration: str | None = None,
     db: Database | None = None,
 ) -> None:
-    """Persist executed VC command to vc_command_logs and serve as future Discord log hook."""
+    """Persist executed VC command to vc_command_logs and deliver to punishment_log_channel_id."""
     target_id = getattr(target, "id", None)
     active_db = db or _logging_db
     if active_db is not None:
@@ -106,13 +260,26 @@ async def log_vc_action(
             )
 
     logger.debug(
-        "VC action hook | guild=%s action=%s actor=%s target=%s details=%s",
+        "VC action hook | guild=%s case=%s action=%s actor=%s target=%s details=%s",
         guild.id,
+        case_id,
         action,
         actor.id,
         target_id,
         details,
     )
+    if case_id or action.lower() in _PUNISHMENT_ACTIONS:
+        await _send_punishment_card(
+            guild,
+            module="VC Mod",
+            action=action,
+            actor=actor,
+            target=target,
+            case_id=case_id,
+            duration=duration,
+            details=details,
+            db=active_db,
+        )
 
 
 async def log_chat_mod_action(
@@ -121,14 +288,30 @@ async def log_chat_mod_action(
     actor: discord.Member | discord.ClientUser,
     target: discord.Member | discord.abc.GuildChannel | None = None,
     details: str = "",
+    *,
+    case_id: str | None = None,
+    duration: str | None = None,
+    db: Database | None = None,
 ) -> None:
-    """Future-proof logging hook called after every chat moderation action."""
+    """Deliver chat moderation logs to punishment_log_channel_id (or mod_log_channel_id for purge/lock)."""
     target_id = getattr(target, "id", None)
     logger.debug(
-        "Chat mod action hook | guild=%s action=%s actor=%s target=%s details=%s",
+        "Chat mod action hook | guild=%s case=%s action=%s actor=%s target=%s details=%s",
         guild.id,
+        case_id,
         action,
         actor.id,
         target_id,
         details,
+    )
+    await _send_punishment_card(
+        guild,
+        module="Chat Mod",
+        action=action,
+        actor=actor,
+        target=target,
+        case_id=case_id,
+        duration=duration,
+        details=details,
+        db=db,
     )

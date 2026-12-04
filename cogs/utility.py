@@ -10,7 +10,8 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils.embeds import send_error, send_info, send_success
-from utils.permissions import is_server_or_bot_owner, is_staff_member
+from utils.logging_hooks import log_nick_action
+from utils.permissions import is_any_mod_member, is_server_or_bot_owner
 
 if TYPE_CHECKING:
     from main import DhwaniBot
@@ -34,15 +35,12 @@ class UtilityCog(commands.Cog, name="Utility"):
         target: discord.Member,
         nickname: str | None,
     ) -> None:
-        can_use = (
-            invoker.guild_permissions.manage_nicknames
-            or await is_staff_member(self.bot, guild, invoker)
-        )
+        can_use = await is_any_mod_member(self.bot, guild, invoker)
         if not can_use:
             await send_error(
                 responder,
                 "Permission Denied",
-                "You need **Manage Nicknames**, **Staff**, **Bot Admin**, or **Owner** access to change nicknames.",
+                "Only the **Server Owner**, **Server Administrators**, **Management**, or configured **Mod Roles** can change nicknames.",
                 footer="Dhwani • Nickname Manager",
             )
             return
@@ -100,6 +98,7 @@ class UtilityCog(commands.Cog, name="Utility"):
             )
             return
 
+        old_nick = target.nick
         try:
             await target.edit(
                 nick=new_nick,
@@ -122,6 +121,15 @@ class UtilityCog(commands.Cog, name="Utility"):
                 footer="Dhwani • Nickname Manager",
             )
             return
+
+        await log_nick_action(
+            guild,
+            invoker,
+            target,
+            old_nick,
+            new_nick,
+            db=self.bot.db,
+        )
 
         if new_nick is None:
             desc = f"Cleared {target.mention}'s nickname (reset to **{target.name}**)."

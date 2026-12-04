@@ -113,6 +113,22 @@ async def is_chat_mod_member(
     return bool({r.id for r in member.roles} & chat_mod_ids)
 
 
+async def is_any_mod_member(
+    bot: DhwaniBot, guild: discord.Guild, member: discord.Member
+) -> bool:
+    """Return True if member is Owner, Admin, Management, or holds any configured Mod role."""
+    if await is_management_member(bot, guild, member):
+        return True
+    member_role_ids = {r.id for r in member.roles}
+    if await get_member_mod_role_ids(bot, guild, member):
+        return True
+    vc_mod_ids = set(await bot.db.get_vc_mod_roles(guild.id))
+    if member_role_ids & vc_mod_ids:
+        return True
+    chat_mod_ids = set(await bot.db.get_chat_mod_roles(guild.id))
+    return bool(member_role_ids & chat_mod_ids)
+
+
 def check_perk_role_safety(
     guild: discord.Guild, role: discord.Role
 ) -> tuple[bool, str | None]:

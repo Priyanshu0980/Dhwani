@@ -443,6 +443,39 @@ class VcCog(commands.Cog, name="VC"):
 
         return True, None
 
+    async def _record_vc_case(
+        self,
+        *,
+        guild: discord.Guild,
+        action_type: str,
+        target: discord.Member,
+        actor: discord.Member,
+        duration: str | None,
+        reason: str,
+        details: str | None = None,
+    ) -> str:
+        """Create a unified 5-char case and send the punishment log."""
+        case_id = await self.bot.db.create_case(
+            guild_id=guild.id,
+            module="vc",
+            action_type=action_type,
+            target_id=target.id,
+            actor_id=actor.id,
+            duration=duration,
+            reason=reason,
+        )
+        await log_vc_action(
+            guild,
+            action_type,
+            actor,
+            target,
+            details or reason,
+            case_id=case_id,
+            duration=duration,
+            db=self.bot.db,
+        )
+        return case_id
+
     # ------------------------------------------------------------------
     # Background Punishment Expiry & Voice State Enforcement
     # ------------------------------------------------------------------
@@ -926,14 +959,20 @@ class VcCog(commands.Cog, name="VC"):
         await self.bot.db.add_vc_punishment_history(
             ctx.guild.id, member.id, "dc", ctx.author.id, None, clean_reason
         )
-        await log_vc_action(
-            ctx.guild, "vcdc", ctx.author, member, f"Disconnected from {old_vc.name} ({clean_reason})", db=self.bot.db
+        case_id = await self._record_vc_case(
+            guild=ctx.guild,
+            action_type="vcdc",
+            target=member,
+            actor=ctx.author,
+            duration=None,
+            reason=clean_reason,
+            details=f"Disconnected from {old_vc.name} ({clean_reason})",
         )
         await send_success(
             ctx,
             "Member Disconnected",
-            f"Disconnected {member.mention} from {old_vc.mention}.\n**Reason:** {clean_reason}",
-            footer=f"Dhwani • Staff: {ctx.author.display_name}",
+            f"Disconnected {member.mention} from {old_vc.mention}.\n**Case ID:** `{case_id}`\n**Reason:** {clean_reason}",
+            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -997,13 +1036,13 @@ class VcCog(commands.Cog, name="VC"):
                 await send_error(ctx, "VC Mute Failed", f"Could not mute {member.mention}: {exc}", footer="Dhwani • VC Moderation")
                 return
 
-        await log_vc_action(
-            ctx.guild,
-            "vcmute",
-            ctx.author,
-            member,
-            f"duration={duration_label or 'Indefinite'}, reason={clean_reason}",
-            db=self.bot.db,
+        case_id = await self._record_vc_case(
+            guild=ctx.guild,
+            action_type="vcmute",
+            target=member,
+            actor=ctx.author,
+            duration=duration_label or "Indefinite",
+            reason=clean_reason,
         )
         note = (
             "Applied immediately in VC."
@@ -1013,8 +1052,8 @@ class VcCog(commands.Cog, name="VC"):
         await send_success(
             ctx,
             "VC Mute Applied",
-            f"Server-muted {member.mention}.\n**Expires:** {_format_expiry(expires_at)}\n**Reason:** {clean_reason}\n{note}",
-            footer=f"Dhwani • Staff: {ctx.author.display_name}",
+            f"Server-muted {member.mention}.\n**Case ID:** `{case_id}`\n**Expires:** {_format_expiry(expires_at)}\n**Reason:** {clean_reason}\n{note}",
+            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -1064,12 +1103,19 @@ class VcCog(commands.Cog, name="VC"):
         await self.bot.db.add_vc_punishment_history(
             ctx.guild.id, member.id, "unmute", ctx.author.id, None, clean_reason
         )
-        await log_vc_action(ctx.guild, "vcunmute", ctx.author, member, clean_reason, db=self.bot.db)
+        case_id = await self._record_vc_case(
+            guild=ctx.guild,
+            action_type="vcunmute",
+            target=member,
+            actor=ctx.author,
+            duration=None,
+            reason=clean_reason,
+        )
         await send_success(
             ctx,
             "VC Mute Lifted",
-            f"Removed VC mute for {member.mention}.\n**Reason:** {clean_reason}\n{note}",
-            footer=f"Dhwani • Staff: {ctx.author.display_name}",
+            f"Removed VC mute for {member.mention}.\n**Case ID:** `{case_id}`\n**Reason:** {clean_reason}\n{note}",
+            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -1133,13 +1179,13 @@ class VcCog(commands.Cog, name="VC"):
                 await send_error(ctx, "VC Deafen Failed", f"Could not deafen {member.mention}: {exc}", footer="Dhwani • VC Moderation")
                 return
 
-        await log_vc_action(
-            ctx.guild,
-            "vcdeaf",
-            ctx.author,
-            member,
-            f"duration={duration_label or 'Indefinite'}, reason={clean_reason}",
-            db=self.bot.db,
+        case_id = await self._record_vc_case(
+            guild=ctx.guild,
+            action_type="vcdeaf",
+            target=member,
+            actor=ctx.author,
+            duration=duration_label or "Indefinite",
+            reason=clean_reason,
         )
         note = (
             "Applied immediately in VC."
@@ -1149,8 +1195,8 @@ class VcCog(commands.Cog, name="VC"):
         await send_success(
             ctx,
             "VC Deafen Applied",
-            f"Server-deafened {member.mention}.\n**Expires:** {_format_expiry(expires_at)}\n**Reason:** {clean_reason}\n{note}",
-            footer=f"Dhwani • Staff: {ctx.author.display_name}",
+            f"Server-deafened {member.mention}.\n**Case ID:** `{case_id}`\n**Expires:** {_format_expiry(expires_at)}\n**Reason:** {clean_reason}\n{note}",
+            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -1200,12 +1246,19 @@ class VcCog(commands.Cog, name="VC"):
         await self.bot.db.add_vc_punishment_history(
             ctx.guild.id, member.id, "undeaf", ctx.author.id, None, clean_reason
         )
-        await log_vc_action(ctx.guild, "vcundeaf", ctx.author, member, clean_reason, db=self.bot.db)
+        case_id = await self._record_vc_case(
+            guild=ctx.guild,
+            action_type="vcundeaf",
+            target=member,
+            actor=ctx.author,
+            duration=None,
+            reason=clean_reason,
+        )
         await send_success(
             ctx,
             "VC Deafen Lifted",
-            f"Removed VC deafen for {member.mention}.\n**Reason:** {clean_reason}\n{note}",
-            footer=f"Dhwani • Staff: {ctx.author.display_name}",
+            f"Removed VC deafen for {member.mention}.\n**Case ID:** `{case_id}`\n**Reason:** {clean_reason}\n{note}",
+            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -1273,13 +1326,13 @@ class VcCog(commands.Cog, name="VC"):
             except discord.HTTPException:
                 pass
 
-        await log_vc_action(
-            ctx.guild,
-            "vcban",
-            ctx.author,
-            member,
-            f"duration={duration_label or 'Indefinite'}, reason={clean_reason}",
-            db=self.bot.db,
+        case_id = await self._record_vc_case(
+            guild=ctx.guild,
+            action_type="vcban",
+            target=member,
+            actor=ctx.author,
+            duration=duration_label or "Indefinite",
+            reason=clean_reason,
         )
         extra = (
             " Disconnected from public VC."
@@ -1289,8 +1342,8 @@ class VcCog(commands.Cog, name="VC"):
         await send_success(
             ctx,
             "VC Ban Applied",
-            f"VC-banned {member.mention}.{extra}\n**Expires:** {_format_expiry(expires_at)}\n**Reason:** {clean_reason}",
-            footer=f"Dhwani • Staff: {ctx.author.display_name}",
+            f"VC-banned {member.mention}.{extra}\n**Case ID:** `{case_id}`\n**Expires:** {_format_expiry(expires_at)}\n**Reason:** {clean_reason}",
+            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -1325,12 +1378,19 @@ class VcCog(commands.Cog, name="VC"):
         await self.bot.db.add_vc_punishment_history(
             ctx.guild.id, member.id, "unban", ctx.author.id, None, clean_reason
         )
-        await log_vc_action(ctx.guild, "vcunban", ctx.author, member, clean_reason, db=self.bot.db)
+        case_id = await self._record_vc_case(
+            guild=ctx.guild,
+            action_type="vcunban",
+            target=member,
+            actor=ctx.author,
+            duration=None,
+            reason=clean_reason,
+        )
         await send_success(
             ctx,
             "VC Ban Removed",
-            f"Lifted the VC ban for {member.mention}.\n**Reason:** {clean_reason}",
-            footer=f"Dhwani • Staff: {ctx.author.display_name}",
+            f"Lifted the VC ban for {member.mention}.\n**Case ID:** `{case_id}`\n**Reason:** {clean_reason}",
+            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -1549,19 +1609,20 @@ class VcCog(commands.Cog, name="VC"):
             "5m",
             f"Bounced across {len(public_vcs)} public VCs",
         )
-        await log_vc_action(
-            ctx.guild,
-            "vcbomb",
-            ctx.author,
-            member,
-            f"Started 5m VC bomb across {len(public_vcs)} public VCs",
-            db=self.bot.db,
+        case_id = await self._record_vc_case(
+            guild=ctx.guild,
+            action_type="vcbomb",
+            target=member,
+            actor=ctx.author,
+            duration="5m",
+            reason=f"Bounced across {len(public_vcs)} public VCs",
+            details=f"Started 5m VC bomb across {len(public_vcs)} public VCs",
         )
         await send_neutral(
             ctx,
             "VC Bomb Started",
-            f"Bouncing {member.mention} across **{len(public_vcs)}** public VCs every **10s** until <t:{int(end_time)}:T> (persists if they leave & rejoin).\nUse `vcbomb stop {member.mention}` to cancel early.",
-            footer=f"Dhwani • Admin: {ctx.author.display_name}",
+            f"Bouncing {member.mention} across **{len(public_vcs)}** public VCs every **10s** until <t:{int(end_time)}:T> (persists if they leave & rejoin).\n**Case ID:** `{case_id}`\nUse `vcbomb stop {member.mention}` to cancel early.",
+            footer=f"Dhwani • Case {case_id} • Admin: {ctx.author.display_name}",
         )
 
     @vcbomb_group.command(
