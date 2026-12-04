@@ -74,3 +74,22 @@ async def log_role_action(
             guild.id,
             exc_info=True,
         )
+
+
+async def log_vc_action(
+    guild: discord.Guild,
+    action: str,
+    actor: discord.Member | discord.ClientUser,
+    target: discord.Member | discord.abc.GuildChannel | None = None,
+    details: str = "",
+) -> None:
+    """Future-proof VC moderation/admin audit logging hook (currently no-op)."""
+    target_id = getattr(target, "id", None)
+    logger.debug(
+        "VC action hook | guild=%s action=%s actor=%s target=%s details=%s",
+        guild.id,
+        action,
+        actor.id,
+        target_id,
+        details,
+    )

@@ -21,6 +21,7 @@ INITIAL_EXTENSIONS: tuple[str, ...] = (
     "cogs.setup",
     "cogs.config",
     "cogs.roles",
+    "cogs.vc",
     "cogs.music",
     "cogs.chat",
     "cogs.afk",
@@ -122,6 +123,15 @@ class DhwaniBot(commands.Bot):
                             f"`{primary}<bind_name> @user` (instant toggle for Mod / Binded roles)\n"
                             f"`{primary}config` • `{primary}config bot-admin @user` • `{primary}config management @role`\n"
                             f"`{primary}config mod @role <name>` • `{primary}config mod-add/@remove` • `{primary}config role @role [name]`"
+                        ),
+                    ),
+                    (
+                        "Voice Channel Controls (`?vc*`)",
+                        (
+                            f"`{primary}vcreq @user` • `{primary}vcinv @user` (member VC requests)\n"
+                            f"`{primary}vcpull @user` • `{primary}vcdrag @user #vc` • `{primary}vcdc @user` (Management+)\n"
+                            f"`{primary}vcmute` / `vcunmute` • `{primary}vcdeaf` / `vcundeaf` • `{primary}vcban` / `vcunban`\n"
+                            f"`{primary}vcpullall #vc` • `{primary}vcbomb @user` • `{primary}vcbomb stop @user` (Admin+)"
                         ),
                     ),
                     (

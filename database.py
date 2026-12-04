@@ -58,6 +58,19 @@ class AfkPingRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class VcPunishmentRecord:
+    """Persistent VC mute, deafen, or ban record for a guild member."""
+
+    guild_id: int
+    user_id: int
+    type: str
+    expires_at: int | None
+    pending_revert: bool
+    reason: str
+    actor_id: int
+
+
+@dataclass(frozen=True, slots=True)
 class GuildSettings:
     """Snapshot of all persisted settings for a single Discord guild."""
 
@@ -208,6 +221,17 @@ class Database:
                 accent_color INTEGER DEFAULT NULL,
                 footer_text  TEXT DEFAULT NULL,
                 bio          TEXT DEFAULT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS vc_punishments (
+                guild_id       INTEGER NOT NULL,
+                user_id        INTEGER NOT NULL,
+                type           TEXT NOT NULL CHECK (type IN ('mute', 'deaf', 'ban')),
+                expires_at     INTEGER DEFAULT NULL,
+                pending_revert INTEGER NOT NULL DEFAULT 0,
+                reason         TEXT NOT NULL DEFAULT 'No reason provided',
+                actor_id       INTEGER NOT NULL,
+                PRIMARY KEY (guild_id, user_id, type)
             );
             """
         )
@@ -1034,6 +1058,134 @@ class Database:
         )
         await self.conn.commit()
         self._branding_cache.pop(guild_id, None)
+
+    # ------------------------------------------------------------------
+    # Voice Channel Punishments (Mute / Deafen / Ban)
+    # ------------------------------------------------------------------
+
+    async def upsert_vc_punishment(
+        self,
+        guild_id: int,
+        user_id: int,
+        ptype: str,
+        expires_at: int | None,
+        reason: str,
+        actor_id: int,
+        *,
+        pending_revert: int = 0,
+    ) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO vc_punishments (
+                guild_id, user_id, type, expires_at, pending_revert, reason, actor_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id, user_id, type) DO UPDATE SET
+                expires_at = excluded.expires_at,
+                pending_revert = excluded.pending_revert,
+                reason = excluded.reason,
+                actor_id = excluded.actor_id
+            """,
+            (guild_id, user_id, ptype, expires_at, pending_revert, reason, actor_id),
+        )
+        await self.conn.commit()
+
+    async def get_vc_punishment(
+        self, guild_id: int, user_id: int, ptype: str
+    ) -> VcPunishmentRecord | None:
+        async with self.conn.execute(
+            """
+            SELECT guild_id, user_id, type, expires_at, pending_revert, reason, actor_id
+            FROM vc_punishments
+            WHERE guild_id = ? AND user_id = ? AND type = ?
+            LIMIT 1
+            """,
+            (guild_id, user_id, ptype),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        return VcPunishmentRecord(
+            guild_id=int(row[0]),
+            user_id=int(row[1]),
+            type=str(row[2]),
+            expires_at=int(row[3]) if row[3] is not None else None,
+            pending_revert=bool(row[4]),
+            reason=str(row[5]),
+            actor_id=int(row[6]),
+        )
+
+    async def get_user_vc_punishments(
+        self, guild_id: int, user_id: int
+    ) -> list[VcPunishmentRecord]:
+        async with self.conn.execute(
+            """
+            SELECT guild_id, user_id, type, expires_at, pending_revert, reason, actor_id
+            FROM vc_punishments
+            WHERE guild_id = ? AND user_id = ?
+            """,
+            (guild_id, user_id),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            VcPunishmentRecord(
+                guild_id=int(r[0]),
+                user_id=int(r[1]),
+                type=str(r[2]),
+                expires_at=int(r[3]) if r[3] is not None else None,
+                pending_revert=bool(r[4]),
+                reason=str(r[5]),
+                actor_id=int(r[6]),
+            )
+            for r in rows
+        ]
+
+    async def delete_vc_punishment(
+        self, guild_id: int, user_id: int, ptype: str
+    ) -> bool:
+        cursor = await self.conn.execute(
+            "DELETE FROM vc_punishments WHERE guild_id = ? AND user_id = ? AND type = ?",
+            (guild_id, user_id, ptype),
+        )
+        await self.conn.commit()
+        return cursor.rowcount > 0
+
+    async def mark_vc_punishment_pending_revert(
+        self, guild_id: int, user_id: int, ptype: str
+    ) -> None:
+        await self.conn.execute(
+            """
+            UPDATE vc_punishments
+            SET pending_revert = 1
+            WHERE guild_id = ? AND user_id = ? AND type = ?
+            """,
+            (guild_id, user_id, ptype),
+        )
+        await self.conn.commit()
+
+    async def get_expired_vc_punishments(
+        self, now_ts: int
+    ) -> list[VcPunishmentRecord]:
+        async with self.conn.execute(
+            """
+            SELECT guild_id, user_id, type, expires_at, pending_revert, reason, actor_id
+            FROM vc_punishments
+            WHERE expires_at IS NOT NULL AND expires_at <= ? AND pending_revert = 0
+            """,
+            (now_ts,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            VcPunishmentRecord(
+                guild_id=int(r[0]),
+                user_id=int(r[1]),
+                type=str(r[2]),
+                expires_at=int(r[3]) if r[3] is not None else None,
+                pending_revert=bool(r[4]),
+                reason=str(r[5]),
+                actor_id=int(r[6]),
+            )
+            for r in rows
+        ]
 
     # ------------------------------------------------------------------
     # Aggregate Snapshot
