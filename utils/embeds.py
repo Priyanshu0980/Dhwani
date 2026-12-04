@@ -234,8 +234,17 @@ def build_card_view(
 
 
 async def _dispatch_to_target(
-    target: Any, *, reply: bool = False, **kwargs: Any
+    target: Any,
+    *,
+    reply: bool = False,
+    allowed_mentions: discord.AllowedMentions | None = None,
+    **kwargs: Any,
 ) -> discord.Message | None:
+    kwargs["allowed_mentions"] = (
+        allowed_mentions
+        if allowed_mentions is not None
+        else discord.AllowedMentions.none()
+    )
     if isinstance(target, commands.Context):
         return await target.send(**kwargs)
     if isinstance(target, discord.Interaction):
@@ -263,6 +272,7 @@ async def send_card(
     image_url: str | None = None,
     view: discord.ui.View | None = None,
     reply: bool = False,
+    allowed_mentions: discord.AllowedMentions | None = None,
 ) -> discord.Message | None:
     """Send a public Components V2 card (or Embed if an interactive View/fallback is needed)."""
     guild_id = _extract_guild_id(target)
@@ -278,7 +288,13 @@ async def send_card(
     )
 
     if view is not None:
-        return await _dispatch_to_target(target, reply=reply, embed=embed, view=view)
+        return await _dispatch_to_target(
+            target,
+            reply=reply,
+            allowed_mentions=allowed_mentions,
+            embed=embed,
+            view=view,
+        )
 
     card_view = build_card_view(
         title,
@@ -292,11 +308,21 @@ async def send_card(
     )
     if card_view is not None:
         try:
-            return await _dispatch_to_target(target, reply=reply, view=card_view)
+            return await _dispatch_to_target(
+                target,
+                reply=reply,
+                allowed_mentions=allowed_mentions,
+                view=card_view,
+            )
         except (discord.HTTPException, TypeError, ValueError):
             pass
 
-    return await _dispatch_to_target(target, reply=reply, embed=embed)
+    return await _dispatch_to_target(
+        target,
+        reply=reply,
+        allowed_mentions=allowed_mentions,
+        embed=embed,
+    )
 
 
 async def send_success(

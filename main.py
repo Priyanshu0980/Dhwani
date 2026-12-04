@@ -65,6 +65,7 @@ class DhwaniBot(commands.Bot):
             command_prefix=_resolve_prefix,  # type: ignore[arg-type]
             intents=intents,
             help_command=None,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
         self.db = db
         register_branding_db(db)
@@ -129,8 +130,8 @@ class DhwaniBot(commands.Bot):
                         "Voice Channel Controls (`?vc*`)",
                         (
                             f"`{primary}vcreq @user` • `{primary}vcinv @user` (member VC requests)\n"
-                            f"`{primary}vcpull @user` • `{primary}vcdrag @user #vc` • `{primary}vcdc @user` (Management+)\n"
-                            f"`{primary}vcmute` / `vcunmute` • `{primary}vcdeaf` / `vcundeaf` • `{primary}vcban` / `vcunban`\n"
+                            f"`{primary}vcpull @user` • `{primary}vcdrag @user #vc` • `{primary}vcdragme @user` • `{primary}vcdc @user` (Management+)\n"
+                            f"`{primary}vcmute` / `vcunmute` • `{primary}vcdeaf` / `vcundeaf` • `{primary}vcban` / `vcunban` • `{primary}vchistory @user`\n"
                             f"`{primary}vcpullall #vc` • `{primary}vcbomb @user` • `{primary}vcbomb stop @user` (Admin+)"
                         ),
                     ),

@@ -1,4 +1,4 @@
-"""Voice Channel (VC) requests, moderation, bans, pullall, and vcbomb module."""
+"""Voice Channel (VC) requests, moderation, bans, vcdragme, vchistory, pullall, and vcbomb."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from utils.embeds import (
     info_embed,
     neutral_embed,
     send_error,
+    send_info,
     send_neutral,
     send_success,
     success_embed,
@@ -78,17 +79,21 @@ def is_non_hidden_vc(channel: discord.VoiceChannel | discord.StageChannel) -> bo
 
 def _split_duration_and_reason(
     duration: str | None, reason: str | None
-) -> tuple[int | None, str]:
-    """Treat duration as optional; if first token isn't a valid duration, fold into reason."""
+) -> tuple[int | None, str | None, str]:
+    """Return (seconds, duration_label, clean_reason). Folds non-duration text into reason."""
     if duration is None:
-        return None, (reason or "").strip()[:200] or "No reason provided"
+        return None, None, (reason or "").strip()[:200] or "No reason provided"
 
     secs = parse_duration(duration)
     if secs is not None:
-        return secs, (reason or "").strip()[:200] or "No reason provided"
+        return (
+            secs,
+            duration.strip().lower(),
+            (reason or "").strip()[:200] or "No reason provided",
+        )
 
     combined = f"{duration} {reason or ''}".strip()[:200]
-    return None, combined or "No reason provided"
+    return None, None, combined or "No reason provided"
 
 
 def _format_expiry(expires_at: int | None) -> str:
@@ -129,6 +134,7 @@ class VcRequestView(discord.ui.View):
                         footer="Dhwani • VC Request",
                     ),
                     view=self,
+                    allowed_mentions=discord.AllowedMentions.none(),
                 )
             except discord.HTTPException:
                 pass
@@ -144,6 +150,7 @@ class VcRequestView(discord.ui.View):
                     f"Only <@{self.target_id}> can respond to this request.",
                 ),
                 ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
             )
             return
 
@@ -169,6 +176,7 @@ class VcRequestView(discord.ui.View):
                     footer="Dhwani • VC Request",
                 ),
                 view=self,
+                allowed_mentions=discord.AllowedMentions.none(),
             )
             self.stop()
             return
@@ -182,6 +190,7 @@ class VcRequestView(discord.ui.View):
                     footer="Dhwani • VC Request",
                 ),
                 view=self,
+                allowed_mentions=discord.AllowedMentions.none(),
             )
             self.stop()
             return
@@ -209,6 +218,7 @@ class VcRequestView(discord.ui.View):
                     footer="Dhwani • VC Request",
                 ),
                 view=self,
+                allowed_mentions=discord.AllowedMentions.none(),
             )
             self.stop()
             return
@@ -221,6 +231,7 @@ class VcRequestView(discord.ui.View):
                 footer="Dhwani • VC Request",
             ),
             view=self,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
         self.stop()
 
@@ -235,6 +246,7 @@ class VcRequestView(discord.ui.View):
                     f"Only <@{self.target_id}> can respond to this request.",
                 ),
                 ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
             )
             return
 
@@ -246,16 +258,18 @@ class VcRequestView(discord.ui.View):
                 footer="Dhwani • VC Request",
             ),
             view=self,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
         self.stop()
 
 
 class VcCog(commands.Cog, name="VC"):
-    """Voice Channel requests, moderation, persistent bans, pullall, and vcbomb."""
+    """Voice Channel requests, moderation, persistent bans, vcdragme, vchistory, and vcbomb."""
 
     def __init__(self, bot: DhwaniBot) -> None:
         self.bot = bot
-        self._active_bombs: dict[tuple[int, int], asyncio.Task[None]] = {}
+        # (guild_id, user_id) -> (end_time_epoch, task)
+        self._active_bombs: dict[tuple[int, int], tuple[float, asyncio.Task[None]]] = {}
 
     async def cog_load(self) -> None:
         if not self.vc_expiry_loop.is_running():
@@ -264,13 +278,19 @@ class VcCog(commands.Cog, name="VC"):
     async def cog_unload(self) -> None:
         if self.vc_expiry_loop.is_running():
             self.vc_expiry_loop.cancel()
-        for task in list(self._active_bombs.values()):
+        for _, task in list(self._active_bombs.values()):
             task.cancel()
         self._active_bombs.clear()
 
     # ------------------------------------------------------------------
     # Hierarchy & Permission Checks
     # ------------------------------------------------------------------
+
+    async def can_use_vc_mod(
+        self, guild: discord.Guild, member: discord.Member
+    ) -> bool:
+        """Extension point for VC moderation access (Owner / Admin / Management)."""
+        return await is_management_member(self.bot, guild, member)
 
     async def _require_management(
         self, ctx: commands.Context[DhwaniBot]
@@ -280,7 +300,7 @@ class VcCog(commands.Cog, name="VC"):
                 ctx, "Server Only", "This command can only be used inside a server."
             )
             return False
-        if not await is_management_member(self.bot, ctx.guild, ctx.author):
+        if not await self.can_use_vc_mod(ctx.guild, ctx.author):
             await send_error(
                 ctx,
                 "Permission Denied",
@@ -375,6 +395,7 @@ class VcCog(commands.Cog, name="VC"):
                         guild.me,
                         member,
                         "Expired VC punishment reverted",
+                        db=self.bot.db,
                     )
                 except discord.HTTPException:
                     await self.bot.db.mark_vc_punishment_pending_revert(
@@ -396,11 +417,33 @@ class VcCog(commands.Cog, name="VC"):
         before: discord.VoiceState,
         after: discord.VoiceState,
     ) -> None:
-        """Enforce active VC mutes/deafens/bans and revert pending expiries on VC join."""
+        """Enforce active VC mutes/deafens/bans, revert pending expiries, and resume vcbomb on rejoin."""
         if member.bot or after.channel is None:
             return
 
         guild = member.guild
+
+        # 0. Active VC Bomb rejoin bounce (only if newly joining or changing VC while bomb is active).
+        bomb_entry = self._active_bombs.get((guild.id, member.id))
+        if (
+            bomb_entry is not None
+            and before.channel is None
+            and time.time() < bomb_entry[0]
+            and guild.me.guild_permissions.move_members
+        ):
+            choices = [
+                ch
+                for ch in guild.voice_channels
+                if is_public_vc(ch) and ch.id != after.channel.id
+            ]
+            if choices:
+                try:
+                    await member.move_to(
+                        random.choice(choices), reason="VC bomb active (rejoin)"
+                    )
+                except discord.HTTPException:
+                    pass
+
         records = await self.bot.db.get_user_vc_punishments(guild.id, member.id)
         if not records:
             return
@@ -476,7 +519,7 @@ class VcCog(commands.Cog, name="VC"):
                     pass
 
     # ------------------------------------------------------------------
-    # Member VC Commands (?vcreq, ?vcinv)
+    # Member VC Commands (?vcreq, ?vcinv — 10s cooldown)
     # ------------------------------------------------------------------
 
     async def _send_vc_request(
@@ -505,7 +548,7 @@ class VcCog(commands.Cog, name="VC"):
             await send_error(
                 ctx,
                 "Both Must Be in VC",
-                "Both you and the target member must currently be in a voice channel.",
+                "Both of the members must be in a voice channel",
                 footer="Dhwani • VC Request",
             )
             return
@@ -547,10 +590,14 @@ class VcCog(commands.Cog, name="VC"):
                 f"Click **Accept** to be moved there, or **Reject** to decline."
             )
 
+        await log_vc_action(
+            guild, f"vc{mode}", ctx.author, target, f"channel={target_vc.name}", db=self.bot.db
+        )
         sent = await ctx.send(
             content=target.mention,
             embed=info_embed(title, desc, footer="Dhwani • VC Request (60s)"),
             view=view,
+            allowed_mentions=discord.AllowedMentions(users=[target]),
         )
         view.message = sent
 
@@ -559,8 +606,8 @@ class VcCog(commands.Cog, name="VC"):
         description="Request to join another member's voice channel.",
     )
     @commands.guild_only()
-    @commands.cooldown(1, 30, commands.BucketType.user)
-    @app_commands.checks.cooldown(1, 30.0, key=lambda i: i.user.id)
+    @commands.cooldown(1, 10, commands.BucketType.user)
+    @app_commands.checks.cooldown(1, 10.0, key=lambda i: i.user.id)
     @app_commands.describe(member="Member whose voice channel you want to join.")
     async def vcreq(
         self, ctx: commands.Context[DhwaniBot], member: discord.Member
@@ -572,8 +619,8 @@ class VcCog(commands.Cog, name="VC"):
         description="Invite another member to move into your voice channel.",
     )
     @commands.guild_only()
-    @commands.cooldown(1, 30, commands.BucketType.user)
-    @app_commands.checks.cooldown(1, 30.0, key=lambda i: i.user.id)
+    @commands.cooldown(1, 10, commands.BucketType.user)
+    @app_commands.checks.cooldown(1, 10.0, key=lambda i: i.user.id)
     @app_commands.describe(member="Member to invite to your voice channel.")
     async def vcinv(
         self, ctx: commands.Context[DhwaniBot], member: discord.Member
@@ -581,7 +628,7 @@ class VcCog(commands.Cog, name="VC"):
         await self._send_vc_request(ctx, member, mode="inv")
 
     # ------------------------------------------------------------------
-    # Management VC Moderation Commands
+    # Management VC Moderation Commands (2s cooldown)
     # ------------------------------------------------------------------
 
     @commands.hybrid_command(
@@ -589,6 +636,8 @@ class VcCog(commands.Cog, name="VC"):
         description="Pull a member from their VC into your current VC.",
     )
     @commands.guild_only()
+    @commands.cooldown(1, 2, commands.BucketType.user)
+    @app_commands.checks.cooldown(1, 2.0, key=lambda i: i.user.id)
     @app_commands.describe(member="Member to pull into your voice channel.")
     async def vcpull(
         self, ctx: commands.Context[DhwaniBot], member: discord.Member
@@ -625,7 +674,7 @@ class VcCog(commands.Cog, name="VC"):
             await send_error(ctx, "Pull Failed", f"Could not move {member.mention}: {exc}", footer="Dhwani • VC Moderation")
             return
 
-        await log_vc_action(ctx.guild, "vcpull", ctx.author, member, f"Moved to {invoker_vc.name}")
+        await log_vc_action(ctx.guild, "vcpull", ctx.author, member, f"Moved to {invoker_vc.name}", db=self.bot.db)
         await send_success(
             ctx,
             "Member Pulled",
@@ -638,6 +687,8 @@ class VcCog(commands.Cog, name="VC"):
         description="Move a member from their current VC to a target voice channel.",
     )
     @commands.guild_only()
+    @commands.cooldown(1, 2, commands.BucketType.user)
+    @app_commands.checks.cooldown(1, 2.0, key=lambda i: i.user.id)
     @app_commands.describe(member="Member to move.", channel="Destination voice channel.")
     async def vcdrag(
         self,
@@ -672,7 +723,7 @@ class VcCog(commands.Cog, name="VC"):
             await send_error(ctx, "Drag Failed", f"Could not move {member.mention}: {exc}", footer="Dhwani • VC Moderation")
             return
 
-        await log_vc_action(ctx.guild, "vcdrag", ctx.author, member, f"Dragged to {channel.name}")
+        await log_vc_action(ctx.guild, "vcdrag", ctx.author, member, f"Dragged to {channel.name}", db=self.bot.db)
         await send_success(
             ctx,
             "Member Moved",
@@ -681,10 +732,75 @@ class VcCog(commands.Cog, name="VC"):
         )
 
     @commands.hybrid_command(
+        name="vcdragme",
+        description="Move yourself into a member's non-hidden voice channel.",
+    )
+    @commands.guild_only()
+    @commands.cooldown(1, 2, commands.BucketType.user)
+    @app_commands.checks.cooldown(1, 2.0, key=lambda i: i.user.id)
+    @app_commands.describe(member="Member whose voice channel you want to move into.")
+    async def vcdragme(
+        self, ctx: commands.Context[DhwaniBot], member: discord.Member
+    ) -> None:
+        if not await self._require_management(ctx) or ctx.guild is None:
+            return
+        assert isinstance(ctx.author, discord.Member)
+
+        if member.id == ctx.author.id:
+            await send_error(ctx, "Invalid Target", "You cannot drag yourself to yourself.", footer="Dhwani • VC Moderation")
+            return
+
+        invoker_vc = ctx.author.voice.channel if ctx.author.voice else None
+        target_vc = member.voice.channel if member.voice else None
+        if invoker_vc is None or target_vc is None:
+            await send_error(
+                ctx,
+                "Both Must Be in VC",
+                "Both of the members must be in a voice channel",
+                footer="Dhwani • VC Moderation",
+            )
+            return
+
+        if not is_non_hidden_vc(target_vc):
+            await send_error(
+                ctx,
+                "Hidden Channel",
+                f"{target_vc.mention} is hidden and cannot be entered via `?vcdragme`.",
+                footer="Dhwani • VC Moderation",
+            )
+            return
+
+        if invoker_vc.id == target_vc.id:
+            await send_error(ctx, "Already Together", f"You are already in {target_vc.mention}.", footer="Dhwani • VC Moderation")
+            return
+
+        if not ctx.guild.me.guild_permissions.move_members:
+            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Move Members** permission.", footer="Dhwani • VC Moderation")
+            return
+
+        try:
+            await ctx.author.move_to(
+                target_vc, reason=f"vcdragme to {member} ({member.id})"
+            )
+        except discord.HTTPException as exc:
+            await send_error(ctx, "Move Failed", f"Could not move you into {target_vc.mention}: {exc}", footer="Dhwani • VC Moderation")
+            return
+
+        await log_vc_action(ctx.guild, "vcdragme", ctx.author, member, f"Moved self to {target_vc.name}", db=self.bot.db)
+        await send_success(
+            ctx,
+            "Moved to Channel",
+            f"Moved {ctx.author.mention} into {target_vc.mention} with {member.mention}.",
+            footer=f"Dhwani • Staff: {ctx.author.display_name}",
+        )
+
+    @commands.hybrid_command(
         name="vcdc",
         description="Disconnect a member from their current voice channel.",
     )
     @commands.guild_only()
+    @commands.cooldown(1, 2, commands.BucketType.user)
+    @app_commands.checks.cooldown(1, 2.0, key=lambda i: i.user.id)
     @app_commands.describe(member="Member to disconnect.", reason="Optional reason.")
     async def vcdc(
         self,
@@ -719,7 +835,12 @@ class VcCog(commands.Cog, name="VC"):
             await send_error(ctx, "Disconnect Failed", f"Could not disconnect {member.mention}: {exc}", footer="Dhwani • VC Moderation")
             return
 
-        await log_vc_action(ctx.guild, "vcdc", ctx.author, member, f"Disconnected from {old_vc.name} ({clean_reason})")
+        await self.bot.db.add_vc_punishment_history(
+            ctx.guild.id, member.id, "dc", ctx.author.id, None, clean_reason
+        )
+        await log_vc_action(
+            ctx.guild, "vcdc", ctx.author, member, f"Disconnected from {old_vc.name} ({clean_reason})", db=self.bot.db
+        )
         await send_success(
             ctx,
             "Member Disconnected",
@@ -729,9 +850,11 @@ class VcCog(commands.Cog, name="VC"):
 
     @commands.hybrid_command(
         name="vcmute",
-        description="Server voice-mute a member (persists in SQLite if not in VC).",
+        description="Server voice-mute a member (persists if not currently in VC).",
     )
     @commands.guild_only()
+    @commands.cooldown(1, 2, commands.BucketType.user)
+    @app_commands.checks.cooldown(1, 2.0, key=lambda i: i.user.id)
     @app_commands.describe(
         member="Member to voice-mute.",
         duration="Optional duration (e.g. 10m, 2h, 1h30m).",
@@ -757,7 +880,7 @@ class VcCog(commands.Cog, name="VC"):
             await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Mute Members** permission.", footer="Dhwani • VC Moderation")
             return
 
-        secs, clean_reason = _split_duration_and_reason(duration, reason)
+        secs, duration_label, clean_reason = _split_duration_and_reason(duration, reason)
         expires_at = int(time.time()) + secs if secs is not None else None
 
         await self.bot.db.upsert_vc_punishment(
@@ -769,12 +892,19 @@ class VcCog(commands.Cog, name="VC"):
             ctx.author.id,
             pending_revert=0,
         )
+        await self.bot.db.add_vc_punishment_history(
+            ctx.guild.id,
+            member.id,
+            "mute",
+            ctx.author.id,
+            duration_label or "Indefinite",
+            clean_reason,
+        )
 
-        applied_now = False
-        if member.voice is not None and member.voice.channel is not None:
+        in_vc = member.voice is not None and member.voice.channel is not None
+        if in_vc:
             try:
                 await member.edit(mute=True, reason=f"vcmute by {ctx.author}: {clean_reason}")
-                applied_now = True
             except discord.HTTPException as exc:
                 await send_error(ctx, "VC Mute Failed", f"Could not mute {member.mention}: {exc}", footer="Dhwani • VC Moderation")
                 return
@@ -784,12 +914,13 @@ class VcCog(commands.Cog, name="VC"):
             "vcmute",
             ctx.author,
             member,
-            f"expires={expires_at}, reason={clean_reason}",
+            f"duration={duration_label or 'Indefinite'}, reason={clean_reason}",
+            db=self.bot.db,
         )
         note = (
             "Applied immediately in VC."
-            if applied_now
-            else "Saved in database — will apply automatically when they join a VC."
+            if in_vc
+            else "Member not in vc - will be in effect if he joins"
         )
         await send_success(
             ctx,
@@ -803,6 +934,8 @@ class VcCog(commands.Cog, name="VC"):
         description="Lift a member's VC mute.",
     )
     @commands.guild_only()
+    @commands.cooldown(1, 2, commands.BucketType.user)
+    @app_commands.checks.cooldown(1, 2.0, key=lambda i: i.user.id)
     @app_commands.describe(member="Member to unmute.", reason="Optional reason.")
     async def vcunmute(
         self,
@@ -832,9 +965,12 @@ class VcCog(commands.Cog, name="VC"):
                 await self.bot.db.mark_vc_punishment_pending_revert(
                     ctx.guild.id, member.id, "mute"
                 )
-            note = "Cleared mute record — if still muted by Discord, it will auto-revert on their next VC join."
+            note = "Member not in vc - will be in effect if he joins"
 
-        await log_vc_action(ctx.guild, "vcunmute", ctx.author, member, clean_reason)
+        await self.bot.db.add_vc_punishment_history(
+            ctx.guild.id, member.id, "unmute", ctx.author.id, None, clean_reason
+        )
+        await log_vc_action(ctx.guild, "vcunmute", ctx.author, member, clean_reason, db=self.bot.db)
         await send_success(
             ctx,
             "VC Mute Lifted",
@@ -844,9 +980,11 @@ class VcCog(commands.Cog, name="VC"):
 
     @commands.hybrid_command(
         name="vcdeaf",
-        description="Server voice-deafen a member (persists in SQLite if not in VC).",
+        description="Server voice-deafen a member (persists if not currently in VC).",
     )
     @commands.guild_only()
+    @commands.cooldown(1, 2, commands.BucketType.user)
+    @app_commands.checks.cooldown(1, 2.0, key=lambda i: i.user.id)
     @app_commands.describe(
         member="Member to voice-deafen.",
         duration="Optional duration (e.g. 10m, 2h, 1h30m).",
@@ -872,7 +1010,7 @@ class VcCog(commands.Cog, name="VC"):
             await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Deafen Members** permission.", footer="Dhwani • VC Moderation")
             return
 
-        secs, clean_reason = _split_duration_and_reason(duration, reason)
+        secs, duration_label, clean_reason = _split_duration_and_reason(duration, reason)
         expires_at = int(time.time()) + secs if secs is not None else None
 
         await self.bot.db.upsert_vc_punishment(
@@ -884,12 +1022,19 @@ class VcCog(commands.Cog, name="VC"):
             ctx.author.id,
             pending_revert=0,
         )
+        await self.bot.db.add_vc_punishment_history(
+            ctx.guild.id,
+            member.id,
+            "deaf",
+            ctx.author.id,
+            duration_label or "Indefinite",
+            clean_reason,
+        )
 
-        applied_now = False
-        if member.voice is not None and member.voice.channel is not None:
+        in_vc = member.voice is not None and member.voice.channel is not None
+        if in_vc:
             try:
                 await member.edit(deafen=True, reason=f"vcdeaf by {ctx.author}: {clean_reason}")
-                applied_now = True
             except discord.HTTPException as exc:
                 await send_error(ctx, "VC Deafen Failed", f"Could not deafen {member.mention}: {exc}", footer="Dhwani • VC Moderation")
                 return
@@ -899,12 +1044,13 @@ class VcCog(commands.Cog, name="VC"):
             "vcdeaf",
             ctx.author,
             member,
-            f"expires={expires_at}, reason={clean_reason}",
+            f"duration={duration_label or 'Indefinite'}, reason={clean_reason}",
+            db=self.bot.db,
         )
         note = (
             "Applied immediately in VC."
-            if applied_now
-            else "Saved in database — will apply automatically when they join a VC."
+            if in_vc
+            else "Member not in vc - will be in effect if he joins"
         )
         await send_success(
             ctx,
@@ -918,6 +1064,8 @@ class VcCog(commands.Cog, name="VC"):
         description="Lift a member's VC deafen.",
     )
     @commands.guild_only()
+    @commands.cooldown(1, 2, commands.BucketType.user)
+    @app_commands.checks.cooldown(1, 2.0, key=lambda i: i.user.id)
     @app_commands.describe(member="Member to undeafen.", reason="Optional reason.")
     async def vcundeaf(
         self,
@@ -947,9 +1095,12 @@ class VcCog(commands.Cog, name="VC"):
                 await self.bot.db.mark_vc_punishment_pending_revert(
                     ctx.guild.id, member.id, "deaf"
                 )
-            note = "Cleared deafen record — if still deafened by Discord, it will auto-revert on their next VC join."
+            note = "Member not in vc - will be in effect if he joins"
 
-        await log_vc_action(ctx.guild, "vcundeaf", ctx.author, member, clean_reason)
+        await self.bot.db.add_vc_punishment_history(
+            ctx.guild.id, member.id, "undeaf", ctx.author.id, None, clean_reason
+        )
+        await log_vc_action(ctx.guild, "vcundeaf", ctx.author, member, clean_reason, db=self.bot.db)
         await send_success(
             ctx,
             "VC Deafen Lifted",
@@ -962,6 +1113,8 @@ class VcCog(commands.Cog, name="VC"):
         description="Ban a member from joining public, non-TempVoice VCs.",
     )
     @commands.guild_only()
+    @commands.cooldown(1, 2, commands.BucketType.user)
+    @app_commands.checks.cooldown(1, 2.0, key=lambda i: i.user.id)
     @app_commands.describe(
         member="Member to VC-ban.",
         duration="Optional duration (e.g. 30m, 2h, 1d).",
@@ -987,7 +1140,7 @@ class VcCog(commands.Cog, name="VC"):
             await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Move Members** permission.", footer="Dhwani • VC Moderation")
             return
 
-        secs, clean_reason = _split_duration_and_reason(duration, reason)
+        secs, duration_label, clean_reason = _split_duration_and_reason(duration, reason)
         expires_at = int(time.time()) + secs if secs is not None else None
 
         await self.bot.db.upsert_vc_punishment(
@@ -998,6 +1151,14 @@ class VcCog(commands.Cog, name="VC"):
             clean_reason,
             ctx.author.id,
             pending_revert=0,
+        )
+        await self.bot.db.add_vc_punishment_history(
+            ctx.guild.id,
+            member.id,
+            "ban",
+            ctx.author.id,
+            duration_label or "Indefinite",
+            clean_reason,
         )
 
         disconnected = False
@@ -1017,7 +1178,8 @@ class VcCog(commands.Cog, name="VC"):
             "vcban",
             ctx.author,
             member,
-            f"expires={expires_at}, reason={clean_reason}",
+            f"duration={duration_label or 'Indefinite'}, reason={clean_reason}",
+            db=self.bot.db,
         )
         extra = (
             " Disconnected from public VC."
@@ -1036,6 +1198,8 @@ class VcCog(commands.Cog, name="VC"):
         description="Remove a member's VC ban.",
     )
     @commands.guild_only()
+    @commands.cooldown(1, 2, commands.BucketType.user)
+    @app_commands.checks.cooldown(1, 2.0, key=lambda i: i.user.id)
     @app_commands.describe(member="Member to unban from VCs.", reason="Optional reason.")
     async def vcunban(
         self,
@@ -1058,12 +1222,56 @@ class VcCog(commands.Cog, name="VC"):
             )
             return
 
-        await log_vc_action(ctx.guild, "vcunban", ctx.author, member, clean_reason)
+        await self.bot.db.add_vc_punishment_history(
+            ctx.guild.id, member.id, "unban", ctx.author.id, None, clean_reason
+        )
+        await log_vc_action(ctx.guild, "vcunban", ctx.author, member, clean_reason, db=self.bot.db)
         await send_success(
             ctx,
             "VC Ban Removed",
             f"Lifted the VC ban for {member.mention}.\n**Reason:** {clean_reason}",
             footer=f"Dhwani • Staff: {ctx.author.display_name}",
+        )
+
+    @commands.hybrid_command(
+        name="vchistory",
+        description="View a member's past VC punishment history.",
+    )
+    @commands.guild_only()
+    @commands.cooldown(1, 2, commands.BucketType.user)
+    @app_commands.checks.cooldown(1, 2.0, key=lambda i: i.user.id)
+    @app_commands.describe(member="Member whose VC punishment history to inspect.")
+    async def vchistory(
+        self, ctx: commands.Context[DhwaniBot], member: discord.Member
+    ) -> None:
+        if not await self._require_management(ctx) or ctx.guild is None:
+            return
+
+        records = await self.bot.db.get_vc_punishment_history(
+            ctx.guild.id, member.id, limit=10
+        )
+        if not records:
+            await send_info(
+                ctx,
+                f"VC History — {member.display_name}",
+                f"{member.mention} has no recorded VC punishments in **{ctx.guild.name}**.",
+                footer="Dhwani • VC History",
+            )
+            return
+
+        lines: list[str] = []
+        for entry in records:
+            dur_text = f" (`{entry.duration}`)" if entry.duration else ""
+            lines.append(
+                f"• **{entry.action_type.upper()}**{dur_text} by <@{entry.actor_id}> <t:{entry.created_at}:R>\n"
+                f"  ↳ *{entry.reason}*"
+            )
+
+        await send_info(
+            ctx,
+            f"VC History — {member.display_name}",
+            "\n".join(lines),
+            footer=f"Dhwani • Showing latest {len(records)} entry(s)",
         )
 
     # ------------------------------------------------------------------
@@ -1124,6 +1332,7 @@ class VcCog(commands.Cog, name="VC"):
             ctx.author,
             channel,
             f"Moved {moved}/{len(targets)} members to {dest_vc.name}",
+            db=self.bot.db,
         )
         await send_success(
             ctx,
@@ -1166,7 +1375,7 @@ class VcCog(commands.Cog, name="VC"):
 
         bomb_key = (ctx.guild.id, member.id)
         existing = self._active_bombs.get(bomb_key)
-        if existing is not None and not existing.done():
+        if existing is not None and not existing[1].done() and time.time() < existing[0]:
             await send_error(
                 ctx,
                 "Already Active",
@@ -1189,53 +1398,62 @@ class VcCog(commands.Cog, name="VC"):
 
         guild = ctx.guild
         target_id = member.id
+        end_time = time.time() + VC_BOMB_DURATION_SECONDS
 
         async def _bomb_runner() -> None:
-            steps = VC_BOMB_DURATION_SECONDS // VC_BOMB_INTERVAL_SECONDS
             try:
-                for _ in range(steps):
+                while time.time() < end_time:
                     target = guild.get_member(target_id)
-                    if (
-                        target is None
-                        or target.voice is None
-                        or target.voice.channel is None
-                    ):
+                    if target is None:
                         break
 
-                    current_id = target.voice.channel.id
-                    choices = [
-                        ch
-                        for ch in guild.voice_channels
-                        if is_public_vc(ch) and ch.id != current_id
-                    ]
-                    if not choices:
-                        break
-                    dest = random.choice(choices)
-                    try:
-                        await target.move_to(dest, reason="VC bomb active")
-                    except discord.HTTPException:
-                        break
+                    if target.voice is not None and target.voice.channel is not None:
+                        current_id = target.voice.channel.id
+                        choices = [
+                            ch
+                            for ch in guild.voice_channels
+                            if is_public_vc(ch) and ch.id != current_id
+                        ]
+                        if choices:
+                            try:
+                                await target.move_to(
+                                    random.choice(choices), reason="VC bomb active"
+                                )
+                            except discord.HTTPException:
+                                pass
 
-                    await asyncio.sleep(VC_BOMB_INTERVAL_SECONDS)
+                    remaining = end_time - time.time()
+                    if remaining <= 0:
+                        break
+                    await asyncio.sleep(min(VC_BOMB_INTERVAL_SECONDS, remaining))
             except asyncio.CancelledError:
                 raise
             finally:
                 self._active_bombs.pop(bomb_key, None)
 
         task = asyncio.create_task(_bomb_runner())
-        self._active_bombs[bomb_key] = task
+        self._active_bombs[bomb_key] = (end_time, task)
 
+        await self.bot.db.add_vc_punishment_history(
+            ctx.guild.id,
+            member.id,
+            "bomb",
+            ctx.author.id,
+            "5m",
+            f"Bounced across {len(public_vcs)} public VCs",
+        )
         await log_vc_action(
             ctx.guild,
             "vcbomb",
             ctx.author,
             member,
             f"Started 5m VC bomb across {len(public_vcs)} public VCs",
+            db=self.bot.db,
         )
         await send_neutral(
             ctx,
             "VC Bomb Started",
-            f"Bouncing {member.mention} across **{len(public_vcs)}** public VCs every **10s** for **5 minutes**.\nUse `vcbomb stop {member.mention}` to cancel early.",
+            f"Bouncing {member.mention} across **{len(public_vcs)}** public VCs every **10s** until <t:{int(end_time)}:T> (persists if they leave & rejoin).\nUse `vcbomb stop {member.mention}` to cancel early.",
             footer=f"Dhwani • Admin: {ctx.author.display_name}",
         )
 
@@ -1251,8 +1469,8 @@ class VcCog(commands.Cog, name="VC"):
             return
 
         bomb_key = (ctx.guild.id, member.id)
-        task = self._active_bombs.pop(bomb_key, None)
-        if task is None or task.done():
+        entry = self._active_bombs.pop(bomb_key, None)
+        if entry is None or entry[1].done():
             await send_error(
                 ctx,
                 "Not Active",
@@ -1261,8 +1479,8 @@ class VcCog(commands.Cog, name="VC"):
             )
             return
 
-        task.cancel()
-        await log_vc_action(ctx.guild, "vcbomb_stop", ctx.author, member, "Stopped early")
+        entry[1].cancel()
+        await log_vc_action(ctx.guild, "vcbomb_stop", ctx.author, member, "Stopped early", db=self.bot.db)
         await send_success(
             ctx,
             "VC Bomb Stopped",

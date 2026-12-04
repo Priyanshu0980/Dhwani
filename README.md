@@ -14,9 +14,9 @@
    - `?config ...`: `bot-admin` (Owner/Admin only), `management`, `management-remove`, `management-list`, `mod @role <name>`, `mod-delete`, `mod-list [@role]`, `mod-add @role <a,b>`, `mod-remove @role <a,b>`, `role @role [name]`, `role-list`.
    - Member-facing commands: `?{bind_name} @user` dynamic toggles, `?role add @user` and `?role remove @user` interactive dropdowns, and `log_role_action(...)` audit hook when `role_log_channel_id` is set.
 4. **Voice Channel (VC) Module (`cogs/vc.py`, `utils/logging_hooks.py`)**
-   - Member commands (30s cooldown): `?vcreq @user`, `?vcinv @user` (Accept/Reject buttons, works on non-hidden VCs).
-   - Management moderation: `?vcpull`, `?vcdrag`, `?vcdc`, `?vcmute`/`?vcunmute`, `?vcdeaf`/`?vcundeaf`, `?vcban`/`?vcunban` (persistent SQLite timers, `pending_revert`, and `is_public_vc` TempVoice protection).
-   - Admin commands: `?vcpullall #vc` (0.4s rate-limit safe delay) and `?vcbomb @user` / `?vcbomb stop @user` (5m across public VCs).
+   - Member commands (10s cooldown): `?vcreq @user`, `?vcinv @user` (Accept/Reject buttons, notifies target only).
+   - Management moderation (2s cooldown): `?vcpull`, `?vcdrag`, `?vcdragme`, `?vcdc`, `?vcmute`/`?vcunmute`, `?vcdeaf`/`?vcundeaf`, `?vcban`/`?vcunban`, `?vchistory @user` (persistent SQLite timers, history & command logs, `pending_revert`, and `is_public_vc` TempVoice protection).
+   - Admin commands: `?vcpullall #vc` (0.4s rate-limit safe delay) and `?vcbomb @user` / `?vcbomb stop @user` (5m across public VCs, persists across leaves/rejoins).
 5. **Music Player (`cogs/music.py`)**
    - `?join`, `?247`, `?play <query/url>`, `?play sp <query>`, `?play yt <query>`, `?loop [track|queue]`, `?shuffle`, `?pause`, `?resume`, `?skip`, `?queue`, `?stop`.
    - Lazy-loads YouTube playlists (`list=`) and Spotify playlists/albums (`/playlist/`, `/album/`) up to 100 tracks.

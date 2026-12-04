@@ -71,6 +71,20 @@ class VcPunishmentRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class VcHistoryRecord:
+    """Permanent audit entry for VC punishments (mute/unmute/deaf/undeaf/ban/unban/dc/bomb)."""
+
+    id: int
+    guild_id: int
+    user_id: int
+    action_type: str
+    actor_id: int
+    duration: str | None
+    reason: str
+    created_at: int
+
+
+@dataclass(frozen=True, slots=True)
 class GuildSettings:
     """Snapshot of all persisted settings for a single Discord guild."""
 
@@ -232,6 +246,27 @@ class Database:
                 reason         TEXT NOT NULL DEFAULT 'No reason provided',
                 actor_id       INTEGER NOT NULL,
                 PRIMARY KEY (guild_id, user_id, type)
+            );
+
+            CREATE TABLE IF NOT EXISTS vc_punishment_history (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id    INTEGER NOT NULL,
+                user_id     INTEGER NOT NULL,
+                action_type TEXT NOT NULL,
+                actor_id    INTEGER NOT NULL,
+                duration    TEXT DEFAULT NULL,
+                reason      TEXT NOT NULL,
+                created_at  INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS vc_command_logs (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id     INTEGER NOT NULL,
+                command_name TEXT NOT NULL,
+                actor_id     INTEGER NOT NULL,
+                target_id    INTEGER DEFAULT NULL,
+                details      TEXT NOT NULL,
+                created_at   INTEGER NOT NULL
             );
             """
         )
@@ -1139,6 +1174,75 @@ class Database:
             for r in rows
         ]
 
+    async def add_vc_punishment_history(
+        self,
+        guild_id: int,
+        user_id: int,
+        action_type: str,
+        actor_id: int,
+        duration: str | None,
+        reason: str,
+        created_at: int | None = None,
+    ) -> None:
+        ts = created_at if created_at is not None else int(time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO vc_punishment_history (
+                guild_id, user_id, action_type, actor_id, duration, reason, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (guild_id, user_id, action_type, actor_id, duration, reason, ts),
+        )
+        await self.conn.commit()
+
+    async def get_vc_punishment_history(
+        self, guild_id: int, user_id: int, limit: int = 10
+    ) -> list[VcHistoryRecord]:
+        async with self.conn.execute(
+            """
+            SELECT id, guild_id, user_id, action_type, actor_id, duration, reason, created_at
+            FROM vc_punishment_history
+            WHERE guild_id = ? AND user_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (guild_id, user_id, limit),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            VcHistoryRecord(
+                id=int(r[0]),
+                guild_id=int(r[1]),
+                user_id=int(r[2]),
+                action_type=str(r[3]),
+                actor_id=int(r[4]),
+                duration=str(r[5]) if r[5] is not None else None,
+                reason=str(r[6]),
+                created_at=int(r[7]),
+            )
+            for r in rows
+        ]
+
+    async def add_vc_command_log(
+        self,
+        guild_id: int,
+        command_name: str,
+        actor_id: int,
+        target_id: int | None,
+        details: str,
+        created_at: int | None = None,
+    ) -> None:
+        ts = created_at if created_at is not None else int(time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO vc_command_logs (
+                guild_id, command_name, actor_id, target_id, details, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (guild_id, command_name, actor_id, target_id, details, ts),
+        )
+        await self.conn.commit()
+
     async def delete_vc_punishment(
         self, guild_id: int, user_id: int, ptype: str
     ) -> bool:
@@ -1186,6 +1290,75 @@ class Database:
             )
             for r in rows
         ]
+
+    async def add_vc_punishment_history(
+        self,
+        guild_id: int,
+        user_id: int,
+        action_type: str,
+        actor_id: int,
+        duration: str | None,
+        reason: str,
+        created_at: int | None = None,
+    ) -> None:
+        ts = created_at if created_at is not None else int(time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO vc_punishment_history (
+                guild_id, user_id, action_type, actor_id, duration, reason, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (guild_id, user_id, action_type, actor_id, duration, reason, ts),
+        )
+        await self.conn.commit()
+
+    async def get_vc_punishment_history(
+        self, guild_id: int, user_id: int, limit: int = 10
+    ) -> list[VcHistoryRecord]:
+        async with self.conn.execute(
+            """
+            SELECT id, guild_id, user_id, action_type, actor_id, duration, reason, created_at
+            FROM vc_punishment_history
+            WHERE guild_id = ? AND user_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (guild_id, user_id, limit),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            VcHistoryRecord(
+                id=int(r[0]),
+                guild_id=int(r[1]),
+                user_id=int(r[2]),
+                action_type=str(r[3]),
+                actor_id=int(r[4]),
+                duration=str(r[5]) if r[5] is not None else None,
+                reason=str(r[6]),
+                created_at=int(r[7]),
+            )
+            for r in rows
+        ]
+
+    async def add_vc_command_log(
+        self,
+        guild_id: int,
+        command_name: str,
+        actor_id: int,
+        target_id: int | None,
+        details: str,
+        created_at: int | None = None,
+    ) -> None:
+        ts = created_at if created_at is not None else int(time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO vc_command_logs (
+                guild_id, command_name, actor_id, target_id, details, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (guild_id, command_name, actor_id, target_id, details, ts),
+        )
+        await self.conn.commit()
 
     # ------------------------------------------------------------------
     # Aggregate Snapshot

@@ -82,9 +82,29 @@ async def log_vc_action(
     actor: discord.Member | discord.ClientUser,
     target: discord.Member | discord.abc.GuildChannel | None = None,
     details: str = "",
+    *,
+    db: Database | None = None,
 ) -> None:
-    """Future-proof VC moderation/admin audit logging hook (currently no-op)."""
+    """Persist executed VC command to vc_command_logs and serve as future Discord log hook."""
     target_id = getattr(target, "id", None)
+    active_db = db or _logging_db
+    if active_db is not None:
+        try:
+            await active_db.add_vc_command_log(
+                guild_id=guild.id,
+                command_name=action,
+                actor_id=actor.id,
+                target_id=target_id,
+                details=details,
+            )
+        except Exception:
+            logger.debug(
+                "Could not persist vc_command_logs entry for action %s in guild %s.",
+                action,
+                guild.id,
+                exc_info=True,
+            )
+
     logger.debug(
         "VC action hook | guild=%s action=%s actor=%s target=%s details=%s",
         guild.id,
