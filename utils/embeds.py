@@ -17,6 +17,16 @@ COLOR_NEUTRAL = 0xF1C40F
 
 DEFAULT_FOOTER = "Dhwani"
 
+FieldSpec = tuple[str, str] | tuple[str, str, bool]
+
+
+def _unpack_field(field: FieldSpec) -> tuple[str, str, bool]:
+    if len(field) == 3:
+        name, value, inline = field
+        return name, value, bool(inline)
+    name, value = field
+    return name, value, False
+
 HAS_COMPONENTS_V2: bool = all(
     hasattr(discord.ui, attr)
     for attr in ("LayoutView", "Container", "TextDisplay", "Separator")
@@ -78,7 +88,7 @@ def _make_embed(
     description: str,
     color: int,
     *,
-    fields: Sequence[tuple[str, str]] | None = None,
+    fields: Sequence[FieldSpec] | None = None,
     footer: str = DEFAULT_FOOTER,
     thumbnail_url: str | None = None,
     image_url: str | None = None,
@@ -91,8 +101,9 @@ def _make_embed(
         color=discord.Color(resolved_color),
     )
     if fields:
-        for name, value in fields:
-            embed.add_field(name=name, value=value, inline=False)
+        for field in fields:
+            name, value, inline = _unpack_field(field)
+            embed.add_field(name=name, value=value, inline=inline)
     if thumbnail_url:
         embed.set_thumbnail(url=thumbnail_url)
     if image_url:
@@ -106,12 +117,22 @@ def success_embed(
     title: str,
     description: str,
     *,
+    fields: Sequence[FieldSpec] | None = None,
     footer: str = DEFAULT_FOOTER,
+    thumbnail_url: str | None = None,
+    image_url: str | None = None,
     guild_id: int | None = None,
 ) -> discord.Embed:
-    """Create a Green (0x2ECC71) fallback embed for successful actions."""
+    """Create a Green (0x2ECC71) embed for successful actions."""
     return _make_embed(
-        title, description, COLOR_SUCCESS, footer=footer, guild_id=guild_id
+        title,
+        description,
+        COLOR_SUCCESS,
+        fields=fields,
+        footer=footer,
+        thumbnail_url=thumbnail_url,
+        image_url=image_url,
+        guild_id=guild_id,
     )
 
 
@@ -119,12 +140,22 @@ def error_embed(
     title: str,
     description: str,
     *,
+    fields: Sequence[FieldSpec] | None = None,
     footer: str = DEFAULT_FOOTER,
+    thumbnail_url: str | None = None,
+    image_url: str | None = None,
     guild_id: int | None = None,
 ) -> discord.Embed:
-    """Create a Red (0xE74C3C) fallback embed for errors and warnings."""
+    """Create a Red (0xE74C3C) embed for errors and critical alerts."""
     return _make_embed(
-        title, description, COLOR_ERROR, footer=footer, guild_id=guild_id
+        title,
+        description,
+        COLOR_ERROR,
+        fields=fields,
+        footer=footer,
+        thumbnail_url=thumbnail_url,
+        image_url=image_url,
+        guild_id=guild_id,
     )
 
 
@@ -132,12 +163,22 @@ def info_embed(
     title: str,
     description: str,
     *,
+    fields: Sequence[FieldSpec] | None = None,
     footer: str = DEFAULT_FOOTER,
+    thumbnail_url: str | None = None,
+    image_url: str | None = None,
     guild_id: int | None = None,
 ) -> discord.Embed:
-    """Create a Blue (0x3498DB) fallback embed (respecting guild branding color)."""
+    """Create a Blue (0x3498DB) embed (respecting guild branding color)."""
     return _make_embed(
-        title, description, COLOR_INFO, footer=footer, guild_id=guild_id
+        title,
+        description,
+        COLOR_INFO,
+        fields=fields,
+        footer=footer,
+        thumbnail_url=thumbnail_url,
+        image_url=image_url,
+        guild_id=guild_id,
     )
 
 
@@ -145,12 +186,45 @@ def neutral_embed(
     title: str,
     description: str,
     *,
+    fields: Sequence[FieldSpec] | None = None,
     footer: str = DEFAULT_FOOTER,
+    thumbnail_url: str | None = None,
+    image_url: str | None = None,
     guild_id: int | None = None,
 ) -> discord.Embed:
-    """Create a Yellow (0xF1C40F) fallback embed (respecting guild branding color)."""
+    """Create a Yellow (0xF1C40F) embed (respecting guild branding color)."""
     return _make_embed(
-        title, description, COLOR_NEUTRAL, footer=footer, guild_id=guild_id
+        title,
+        description,
+        COLOR_NEUTRAL,
+        fields=fields,
+        footer=footer,
+        thumbnail_url=thumbnail_url,
+        image_url=image_url,
+        guild_id=guild_id,
+    )
+
+
+def warning_embed(
+    title: str,
+    description: str,
+    *,
+    fields: Sequence[FieldSpec] | None = None,
+    footer: str = DEFAULT_FOOTER,
+    thumbnail_url: str | None = None,
+    image_url: str | None = None,
+    guild_id: int | None = None,
+) -> discord.Embed:
+    """Create a Yellow (0xF1C40F) embed for warnings/neutral notices."""
+    return _make_embed(
+        title,
+        description,
+        COLOR_NEUTRAL,
+        fields=fields,
+        footer=footer,
+        thumbnail_url=thumbnail_url,
+        image_url=image_url,
+        guild_id=guild_id,
     )
 
 
@@ -159,7 +233,7 @@ def build_card_view(
     description: str,
     color: int,
     *,
-    fields: Sequence[tuple[str, str]] | None = None,
+    fields: Sequence[FieldSpec] | None = None,
     footer: str = DEFAULT_FOOTER,
     thumbnail_url: str | None = None,
     image_url: str | None = None,
@@ -206,7 +280,8 @@ def build_card_view(
                 visible=True, spacing=discord.SeparatorSpacing.small
             )
         )
-        for name, value in fields:
+        for field in fields:
+            name, value, _inline = _unpack_field(field)
             items.append(discord.ui.TextDisplay(f"**{name}**\n{value}"))
 
     if image_url:
@@ -266,7 +341,7 @@ async def send_card(
     title: str,
     description: str,
     color: int,
-    fields: Sequence[tuple[str, str]] | None = None,
+    fields: Sequence[FieldSpec] | None = None,
     footer: str = DEFAULT_FOOTER,
     thumbnail_url: str | None = None,
     image_url: str | None = None,
@@ -330,7 +405,7 @@ async def send_success(
     title: str,
     description: str,
     *,
-    fields: Sequence[tuple[str, str]] | None = None,
+    fields: Sequence[FieldSpec] | None = None,
     footer: str = DEFAULT_FOOTER,
     reply: bool = False,
 ) -> discord.Message | None:
@@ -350,7 +425,7 @@ async def send_error(
     title: str,
     description: str,
     *,
-    fields: Sequence[tuple[str, str]] | None = None,
+    fields: Sequence[FieldSpec] | None = None,
     footer: str = DEFAULT_FOOTER,
     reply: bool = False,
 ) -> discord.Message | None:
@@ -370,7 +445,7 @@ async def send_info(
     title: str,
     description: str,
     *,
-    fields: Sequence[tuple[str, str]] | None = None,
+    fields: Sequence[FieldSpec] | None = None,
     footer: str = DEFAULT_FOOTER,
     thumbnail_url: str | None = None,
     image_url: str | None = None,
@@ -394,7 +469,7 @@ async def send_neutral(
     title: str,
     description: str,
     *,
-    fields: Sequence[tuple[str, str]] | None = None,
+    fields: Sequence[FieldSpec] | None = None,
     footer: str = DEFAULT_FOOTER,
     reply: bool = False,
 ) -> discord.Message | None:
