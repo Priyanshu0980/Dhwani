@@ -250,11 +250,13 @@ class RoleActionView(discord.ui.View):
             desc += "\n**Skipped:** " + "; ".join(skipped)
 
         self._disable_all()
+        result_embed_fn = success_embed if self.mode == "add" else error_embed
         await interaction.response.edit_message(
-            embed=success_embed(
+            embed=result_embed_fn(
                 f"Roles {verb}",
                 desc,
                 footer=f"Dhwani • Staff: {interaction.user.display_name}",
+                guild_id=guild.id,
             ),
             view=self,
         )
@@ -412,7 +414,8 @@ class RolesCog(commands.Cog, name="Roles"):
             db=self.bot.db,
         )
 
-        await send_success(
+        sender = send_error if has_role else send_success
+        await sender(
             message.channel,
             title,
             f"{target_role.mention} (`{bind_name}`) has been **{verb}** {target_member.mention}.",
