@@ -91,7 +91,6 @@ class VcRequestView(discord.ui.View):
                     embed=neutral_embed(
                         "Request Timed Out",
                         f"<@{self.target_id}> did not respond in time.",
-                        footer="Dhwani • VC Request",
                     ),
                     view=self,
                     allowed_mentions=discord.AllowedMentions.none(),
@@ -133,7 +132,6 @@ class VcRequestView(discord.ui.View):
                 embed=error_embed(
                     "VC State Changed",
                     "One of you is no longer in a voice channel.",
-                    footer="Dhwani • VC Request",
                 ),
                 view=self,
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -147,7 +145,6 @@ class VcRequestView(discord.ui.View):
                 embed=error_embed(
                     "Bot Missing Permission",
                     "Dhwani needs **Move Members** permission to move users between VCs.",
-                    footer="Dhwani • VC Request",
                 ),
                 view=self,
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -175,7 +172,6 @@ class VcRequestView(discord.ui.View):
                 embed=error_embed(
                     "Move Failed",
                     f"Could not move {mover.mention}: {exc}",
-                    footer="Dhwani • VC Request",
                 ),
                 view=self,
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -188,7 +184,6 @@ class VcRequestView(discord.ui.View):
             embed=success_embed(
                 "Request Accepted",
                 desc,
-                footer="Dhwani • VC Request",
             ),
             view=self,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -215,7 +210,6 @@ class VcRequestView(discord.ui.View):
             embed=error_embed(
                 "Request Rejected",
                 f"<@{self.target_id}> declined <@{self.requester_id}>'s VC request.",
-                footer="Dhwani • VC Request",
             ),
             view=self,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -373,7 +367,6 @@ class VcCog(commands.Cog, name="VC"):
                 ctx,
                 "Permission Denied",
                 "Only the **Server Owner**, **Server Administrators**, **Management Roles**, or **VC Mod Roles** can use this command.",
-                footer="Dhwani • VC Moderation",
             )
             return False
         return True
@@ -391,7 +384,6 @@ class VcCog(commands.Cog, name="VC"):
                 ctx,
                 "Permission Denied",
                 "Only the **Server Owner**, **Server Administrators**, or **Management Roles** can use this command.",
-                footer="Dhwani • VC Moderation",
             )
             return False
         return True
@@ -407,7 +399,6 @@ class VcCog(commands.Cog, name="VC"):
                 ctx,
                 "Permission Denied",
                 "Only the **Server Owner** or **Server Administrators** can use this command.",
-                footer="Dhwani • VC Admin",
             )
             return False
         return True
@@ -659,7 +650,6 @@ class VcCog(commands.Cog, name="VC"):
                 ctx,
                 "Invalid Target",
                 "Pick another human member to send a VC request to.",
-                footer="Dhwani • VC Request",
             )
             return
 
@@ -670,7 +660,6 @@ class VcCog(commands.Cog, name="VC"):
                 ctx,
                 "Both Must Be in VC",
                 "Both of the members must be in a voice channel",
-                footer="Dhwani • VC Request",
             )
             return
 
@@ -679,7 +668,6 @@ class VcCog(commands.Cog, name="VC"):
                 ctx,
                 "Hidden Channel",
                 "VC requests cannot be used when either user is in a hidden voice channel.",
-                footer="Dhwani • VC Request",
             )
             return
 
@@ -688,7 +676,6 @@ class VcCog(commands.Cog, name="VC"):
                 ctx,
                 "Already Together",
                 f"You and {target.mention} are already in {invoker_vc.mention}.",
-                footer="Dhwani • VC Request",
             )
             return
 
@@ -716,7 +703,7 @@ class VcCog(commands.Cog, name="VC"):
         )
         sent = await ctx.send(
             content=target.mention,
-            embed=info_embed(title, desc, footer="Dhwani • VC Request (60s)"),
+            embed=info_embed(title, desc),
             view=view,
             allowed_mentions=discord.AllowedMentions(users=[target]),
         )
@@ -771,28 +758,28 @@ class VcCog(commands.Cog, name="VC"):
             ctx.guild, ctx.author, member, allow_bot=True
         )
         if not ok:
-            await send_error(ctx, "Action Blocked", reason or "Cannot target member.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Action Blocked", reason or "Cannot target member.")
             return
 
         invoker_vc = ctx.author.voice.channel if ctx.author.voice else None
         target_vc = member.voice.channel if member.voice else None
         if invoker_vc is None:
-            await send_error(ctx, "Not in VC", "Join a voice channel first.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Not in VC", "Join a voice channel first.")
             return
         if target_vc is None:
-            await send_error(ctx, "Target Not in VC", f"{member.mention} is not in a voice channel.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Target Not in VC", f"{member.mention} is not in a voice channel.")
             return
         if target_vc.id == invoker_vc.id:
-            await send_error(ctx, "Already Here", f"{member.mention} is already in {invoker_vc.mention}.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Already Here", f"{member.mention} is already in {invoker_vc.mention}.")
             return
         if not ctx.guild.me.guild_permissions.move_members:
-            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Move Members** permission.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Move Members** permission.")
             return
 
         try:
             await member.move_to(invoker_vc, reason=f"vcpull by {ctx.author}")
         except discord.HTTPException as exc:
-            await send_error(ctx, "Pull Failed", f"Could not move {member.mention}: {exc}", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Pull Failed", f"Could not move {member.mention}: {exc}")
             return
 
         await log_vc_action(ctx.guild, "vcpull", ctx.author, member, f"Moved to {invoker_vc.name}", db=self.bot.db)
@@ -800,7 +787,6 @@ class VcCog(commands.Cog, name="VC"):
             ctx,
             "Member Pulled",
             f"Moved {member.mention} into {invoker_vc.mention}.",
-            footer=f"Dhwani • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -825,23 +811,23 @@ class VcCog(commands.Cog, name="VC"):
             ctx.guild, ctx.author, member, allow_bot=True
         )
         if not ok:
-            await send_error(ctx, "Action Blocked", reason or "Cannot target member.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Action Blocked", reason or "Cannot target member.")
             return
 
         if member.voice is None or member.voice.channel is None:
-            await send_error(ctx, "Target Not in VC", f"{member.mention} is not in a voice channel.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Target Not in VC", f"{member.mention} is not in a voice channel.")
             return
         if member.voice.channel.id == channel.id:
-            await send_error(ctx, "Already There", f"{member.mention} is already in {channel.mention}.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Already There", f"{member.mention} is already in {channel.mention}.")
             return
         if not ctx.guild.me.guild_permissions.move_members:
-            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Move Members** permission.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Move Members** permission.")
             return
 
         try:
             await member.move_to(channel, reason=f"vcdrag by {ctx.author}")
         except discord.HTTPException as exc:
-            await send_error(ctx, "Drag Failed", f"Could not move {member.mention}: {exc}", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Drag Failed", f"Could not move {member.mention}: {exc}")
             return
 
         await log_vc_action(ctx.guild, "vcdrag", ctx.author, member, f"Dragged to {channel.name}", db=self.bot.db)
@@ -849,7 +835,6 @@ class VcCog(commands.Cog, name="VC"):
             ctx,
             "Member Moved",
             f"Dragged {member.mention} into {channel.mention}.",
-            footer=f"Dhwani • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -868,7 +853,7 @@ class VcCog(commands.Cog, name="VC"):
         assert isinstance(ctx.author, discord.Member)
 
         if member.id == ctx.author.id:
-            await send_error(ctx, "Invalid Target", "You cannot drag yourself to yourself.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Invalid Target", "You cannot drag yourself to yourself.")
             return
 
         invoker_vc = ctx.author.voice.channel if ctx.author.voice else None
@@ -878,7 +863,6 @@ class VcCog(commands.Cog, name="VC"):
                 ctx,
                 "Both Must Be in VC",
                 "Both of the members must be in a voice channel",
-                footer="Dhwani • VC Moderation",
             )
             return
 
@@ -887,16 +871,15 @@ class VcCog(commands.Cog, name="VC"):
                 ctx,
                 "Hidden Channel",
                 f"{target_vc.mention} is hidden and cannot be entered via `?vcdragme`.",
-                footer="Dhwani • VC Moderation",
             )
             return
 
         if invoker_vc.id == target_vc.id:
-            await send_error(ctx, "Already Together", f"You are already in {target_vc.mention}.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Already Together", f"You are already in {target_vc.mention}.")
             return
 
         if not ctx.guild.me.guild_permissions.move_members:
-            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Move Members** permission.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Move Members** permission.")
             return
 
         try:
@@ -904,7 +887,7 @@ class VcCog(commands.Cog, name="VC"):
                 target_vc, reason=f"vcdragme to {member} ({member.id})"
             )
         except discord.HTTPException as exc:
-            await send_error(ctx, "Move Failed", f"Could not move you into {target_vc.mention}: {exc}", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Move Failed", f"Could not move you into {target_vc.mention}: {exc}")
             return
 
         await log_vc_action(ctx.guild, "vcdragme", ctx.author, member, f"Moved self to {target_vc.name}", db=self.bot.db)
@@ -912,7 +895,6 @@ class VcCog(commands.Cog, name="VC"):
             ctx,
             "Moved to Channel",
             f"Moved {ctx.author.mention} into {target_vc.mention} with {member.mention}.",
-            footer=f"Dhwani • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -938,14 +920,14 @@ class VcCog(commands.Cog, name="VC"):
             ctx.guild, ctx.author, member, allow_bot=True
         )
         if not ok:
-            await send_error(ctx, "Action Blocked", block_reason or "Cannot target member.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Action Blocked", block_reason or "Cannot target member.")
             return
 
         if member.voice is None or member.voice.channel is None:
-            await send_error(ctx, "Target Not in VC", f"{member.mention} is not in a voice channel.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Target Not in VC", f"{member.mention} is not in a voice channel.")
             return
         if not ctx.guild.me.guild_permissions.move_members:
-            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Move Members** permission.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Move Members** permission.")
             return
 
         clean_reason = reason.strip()[:200] or "No reason provided"
@@ -953,7 +935,7 @@ class VcCog(commands.Cog, name="VC"):
         try:
             await member.move_to(None, reason=f"vcdc by {ctx.author}: {clean_reason}")
         except discord.HTTPException as exc:
-            await send_error(ctx, "Disconnect Failed", f"Could not disconnect {member.mention}: {exc}", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Disconnect Failed", f"Could not disconnect {member.mention}: {exc}")
             return
 
         await self.bot.db.add_vc_punishment_history(
@@ -972,7 +954,6 @@ class VcCog(commands.Cog, name="VC"):
             ctx,
             "Member Disconnected",
             f"Disconnected {member.mention} from {old_vc.mention}.\n**Case ID:** `{case_id}`\n**Reason:** {clean_reason}",
-            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -1001,10 +982,10 @@ class VcCog(commands.Cog, name="VC"):
 
         ok, block_reason = await self._can_target_member(ctx.guild, ctx.author, member)
         if not ok:
-            await send_error(ctx, "Action Blocked", block_reason or "Cannot target member.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Action Blocked", block_reason or "Cannot target member.")
             return
         if not ctx.guild.me.guild_permissions.mute_members:
-            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Mute Members** permission.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Mute Members** permission.")
             return
 
         secs, duration_label, clean_reason = _split_duration_and_reason(duration, reason)
@@ -1033,7 +1014,7 @@ class VcCog(commands.Cog, name="VC"):
             try:
                 await member.edit(mute=True, reason=f"vcmute by {ctx.author}: {clean_reason}")
             except discord.HTTPException as exc:
-                await send_error(ctx, "VC Mute Failed", f"Could not mute {member.mention}: {exc}", footer="Dhwani • VC Moderation")
+                await send_error(ctx, "VC Mute Failed", f"Could not mute {member.mention}: {exc}")
                 return
 
         case_id = await self._record_vc_case(
@@ -1053,7 +1034,6 @@ class VcCog(commands.Cog, name="VC"):
             ctx,
             "VC Mute Applied",
             f"Server-muted {member.mention}.\n**Case ID:** `{case_id}`\n**Expires:** {_format_expiry(expires_at)}\n**Reason:** {clean_reason}\n{note}",
-            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -1077,10 +1057,10 @@ class VcCog(commands.Cog, name="VC"):
 
         ok, block_reason = await self._can_target_member(ctx.guild, ctx.author, member)
         if not ok:
-            await send_error(ctx, "Action Blocked", block_reason or "Cannot target member.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Action Blocked", block_reason or "Cannot target member.")
             return
         if not ctx.guild.me.guild_permissions.mute_members:
-            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Mute Members** permission.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Mute Members** permission.")
             return
 
         clean_reason = reason.strip()[:200] or "No reason provided"
@@ -1088,7 +1068,7 @@ class VcCog(commands.Cog, name="VC"):
             try:
                 await member.edit(mute=False, reason=f"vcunmute by {ctx.author}: {clean_reason}")
             except discord.HTTPException as exc:
-                await send_error(ctx, "VC Unmute Failed", f"Could not unmute {member.mention}: {exc}", footer="Dhwani • VC Moderation")
+                await send_error(ctx, "VC Unmute Failed", f"Could not unmute {member.mention}: {exc}")
                 return
             await self.bot.db.delete_vc_punishment(ctx.guild.id, member.id, "mute")
             note = "Unmuted immediately in VC."
@@ -1115,7 +1095,6 @@ class VcCog(commands.Cog, name="VC"):
             ctx,
             "VC Mute Lifted",
             f"Removed VC mute for {member.mention}.\n**Case ID:** `{case_id}`\n**Reason:** {clean_reason}\n{note}",
-            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -1144,10 +1123,10 @@ class VcCog(commands.Cog, name="VC"):
 
         ok, block_reason = await self._can_target_member(ctx.guild, ctx.author, member)
         if not ok:
-            await send_error(ctx, "Action Blocked", block_reason or "Cannot target member.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Action Blocked", block_reason or "Cannot target member.")
             return
         if not ctx.guild.me.guild_permissions.deafen_members:
-            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Deafen Members** permission.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Deafen Members** permission.")
             return
 
         secs, duration_label, clean_reason = _split_duration_and_reason(duration, reason)
@@ -1176,7 +1155,7 @@ class VcCog(commands.Cog, name="VC"):
             try:
                 await member.edit(deafen=True, reason=f"vcdeaf by {ctx.author}: {clean_reason}")
             except discord.HTTPException as exc:
-                await send_error(ctx, "VC Deafen Failed", f"Could not deafen {member.mention}: {exc}", footer="Dhwani • VC Moderation")
+                await send_error(ctx, "VC Deafen Failed", f"Could not deafen {member.mention}: {exc}")
                 return
 
         case_id = await self._record_vc_case(
@@ -1196,7 +1175,6 @@ class VcCog(commands.Cog, name="VC"):
             ctx,
             "VC Deafen Applied",
             f"Server-deafened {member.mention}.\n**Case ID:** `{case_id}`\n**Expires:** {_format_expiry(expires_at)}\n**Reason:** {clean_reason}\n{note}",
-            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -1220,10 +1198,10 @@ class VcCog(commands.Cog, name="VC"):
 
         ok, block_reason = await self._can_target_member(ctx.guild, ctx.author, member)
         if not ok:
-            await send_error(ctx, "Action Blocked", block_reason or "Cannot target member.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Action Blocked", block_reason or "Cannot target member.")
             return
         if not ctx.guild.me.guild_permissions.deafen_members:
-            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Deafen Members** permission.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Deafen Members** permission.")
             return
 
         clean_reason = reason.strip()[:200] or "No reason provided"
@@ -1231,7 +1209,7 @@ class VcCog(commands.Cog, name="VC"):
             try:
                 await member.edit(deafen=False, reason=f"vcundeaf by {ctx.author}: {clean_reason}")
             except discord.HTTPException as exc:
-                await send_error(ctx, "VC Undeafen Failed", f"Could not undeafen {member.mention}: {exc}", footer="Dhwani • VC Moderation")
+                await send_error(ctx, "VC Undeafen Failed", f"Could not undeafen {member.mention}: {exc}")
                 return
             await self.bot.db.delete_vc_punishment(ctx.guild.id, member.id, "deaf")
             note = "Undeafened immediately in VC."
@@ -1258,7 +1236,6 @@ class VcCog(commands.Cog, name="VC"):
             ctx,
             "VC Deafen Lifted",
             f"Removed VC deafen for {member.mention}.\n**Case ID:** `{case_id}`\n**Reason:** {clean_reason}\n{note}",
-            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -1287,10 +1264,10 @@ class VcCog(commands.Cog, name="VC"):
 
         ok, block_reason = await self._can_target_member(ctx.guild, ctx.author, member)
         if not ok:
-            await send_error(ctx, "Action Blocked", block_reason or "Cannot target member.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Action Blocked", block_reason or "Cannot target member.")
             return
         if not ctx.guild.me.guild_permissions.move_members:
-            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Move Members** permission.", footer="Dhwani • VC Moderation")
+            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Move Members** permission.")
             return
 
         secs, duration_label, clean_reason = _split_duration_and_reason(duration, reason)
@@ -1343,7 +1320,6 @@ class VcCog(commands.Cog, name="VC"):
             ctx,
             "VC Ban Applied",
             f"VC-banned {member.mention}.{extra}\n**Case ID:** `{case_id}`\n**Expires:** {_format_expiry(expires_at)}\n**Reason:** {clean_reason}",
-            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -1371,7 +1347,6 @@ class VcCog(commands.Cog, name="VC"):
                 ctx,
                 "Not VC Banned",
                 f"{member.mention} does not have an active VC ban.",
-                footer="Dhwani • VC Moderation",
             )
             return
 
@@ -1390,7 +1365,6 @@ class VcCog(commands.Cog, name="VC"):
             ctx,
             "VC Ban Removed",
             f"Lifted the VC ban for {member.mention}.\n**Case ID:** `{case_id}`\n**Reason:** {clean_reason}",
-            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -1415,7 +1389,6 @@ class VcCog(commands.Cog, name="VC"):
                 ctx,
                 f"VC History — {member.display_name}",
                 f"{member.mention} has no recorded VC punishments in **{ctx.guild.name}**.",
-                footer="Dhwani • VC History",
             )
             return
 
@@ -1462,13 +1435,13 @@ class VcCog(commands.Cog, name="VC"):
 
         dest_vc = ctx.author.voice.channel if ctx.author.voice else None
         if dest_vc is None:
-            await send_error(ctx, "Not in VC", "Join a voice channel first.", footer="Dhwani • VC Admin")
+            await send_error(ctx, "Not in VC", "Join a voice channel first.")
             return
         if dest_vc.id == channel.id:
-            await send_error(ctx, "Same Channel", f"You are already in {channel.mention}.", footer="Dhwani • VC Admin")
+            await send_error(ctx, "Same Channel", f"You are already in {channel.mention}.")
             return
         if not ctx.guild.me.guild_permissions.move_members:
-            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Move Members** permission.", footer="Dhwani • VC Admin")
+            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Move Members** permission.")
             return
 
         targets = [m for m in list(channel.members) if not m.bot]
@@ -1477,7 +1450,6 @@ class VcCog(commands.Cog, name="VC"):
                 ctx,
                 "No Members Found",
                 f"There are no non-bot members in {channel.mention}.",
-                footer="Dhwani • VC Admin",
             )
             return
 
@@ -1505,7 +1477,6 @@ class VcCog(commands.Cog, name="VC"):
             ctx,
             "Pull All Complete",
             f"Moved **{moved}** of **{len(targets)}** member(s) from {channel.mention} into {dest_vc.mention}.",
-            footer=f"Dhwani • Admin: {ctx.author.display_name}",
         )
 
     @commands.hybrid_group(
@@ -1524,7 +1495,7 @@ class VcCog(commands.Cog, name="VC"):
 
         ok, block_reason = await self._can_target_member(ctx.guild, ctx.author, member)
         if not ok:
-            await send_error(ctx, "Action Blocked", block_reason or "Cannot target member.", footer="Dhwani • VC Admin")
+            await send_error(ctx, "Action Blocked", block_reason or "Cannot target member.")
             return
 
         if member.voice is None or member.voice.channel is None:
@@ -1532,12 +1503,11 @@ class VcCog(commands.Cog, name="VC"):
                 ctx,
                 "Target Not in VC",
                 f"{member.mention} must currently be in a voice channel.",
-                footer="Dhwani • VC Admin",
             )
             return
 
         if not ctx.guild.me.guild_permissions.move_members:
-            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Move Members** permission.", footer="Dhwani • VC Admin")
+            await send_error(ctx, "Bot Missing Permission", "Dhwani needs **Move Members** permission.")
             return
 
         bomb_key = (ctx.guild.id, member.id)
@@ -1547,7 +1517,6 @@ class VcCog(commands.Cog, name="VC"):
                 ctx,
                 "Already Active",
                 f"A VC bomb is already running on {member.mention}. Run `vcbomb stop @user` to cancel it.",
-                footer="Dhwani • VC Admin",
             )
             return
 
@@ -1559,7 +1528,6 @@ class VcCog(commands.Cog, name="VC"):
                 ctx,
                 "Not Enough Public VCs",
                 "Need at least **2** public, non-TempVoice voice channels for `?vcbomb`.",
-                footer="Dhwani • VC Admin",
             )
             return
 
@@ -1622,7 +1590,6 @@ class VcCog(commands.Cog, name="VC"):
             ctx,
             "VC Bomb Started",
             f"Bouncing {member.mention} across **{len(public_vcs)}** public VCs every **10s** until <t:{int(end_time)}:T> (persists if they leave & rejoin).\n**Case ID:** `{case_id}`\nUse `vcbomb stop {member.mention}` to cancel early.",
-            footer=f"Dhwani • Case {case_id} • Admin: {ctx.author.display_name}",
         )
 
     @vcbomb_group.command(
@@ -1643,7 +1610,6 @@ class VcCog(commands.Cog, name="VC"):
                 ctx,
                 "Not Active",
                 f"There is no active VC bomb running on {member.mention}.",
-                footer="Dhwani • VC Admin",
             )
             return
 
@@ -1653,7 +1619,6 @@ class VcCog(commands.Cog, name="VC"):
             ctx,
             "VC Bomb Stopped",
             f"Stopped the VC bomb on {member.mention}.",
-            footer=f"Dhwani • Admin: {ctx.author.display_name}",
         )
 
 

@@ -161,7 +161,6 @@ async def _send_now_playing_card(
         description=title_line,
         color=COLOR_INFO,
         fields=fields,
-        footer=f"Dhwani • Requested by {track.requester_name}",
         thumbnail_url=track.thumbnail,
     )
 
@@ -283,7 +282,6 @@ class MusicCog(commands.Cog, name="Music"):
                             channel,
                             "Disconnected",
                             f"Dhwani left the voice channel after {timeout // 60} minutes of inactivity.",
-                            footer="Dhwani • Music Player",
                         )
                     except discord.HTTPException:
                         pass
@@ -565,7 +563,6 @@ class MusicCog(commands.Cog, name="Music"):
                 ctx,
                 "Not in Voice Channel",
                 "Join a voice channel first so Dhwani knows where to connect.",
-                footer="Dhwani • Music Player",
             )
             return None
 
@@ -578,7 +575,6 @@ class MusicCog(commands.Cog, name="Music"):
                     ctx,
                     "Already Connected",
                     f"Dhwani is already in {existing_vc.channel.mention}. Join her there or run `/stop` first.",
-                    footer="Dhwani • Music Player",
                 )
                 return None
             return existing_vc
@@ -589,7 +585,6 @@ class MusicCog(commands.Cog, name="Music"):
                 ctx,
                 "Missing Voice Permissions",
                 f"Dhwani needs **Connect** and **Speak** permissions in {target_channel.mention}.",
-                footer="Dhwani • Music Player",
             )
             return None
 
@@ -601,7 +596,6 @@ class MusicCog(commands.Cog, name="Music"):
                 ctx,
                 "Voice Connection Failed",
                 f"Could not connect to {target_channel.mention}: {exc}",
-                footer="Dhwani • Music Player",
             )
             return None
 
@@ -626,7 +620,6 @@ class MusicCog(commands.Cog, name="Music"):
                         channel,
                         "FFmpeg Not Installed",
                         "FFmpeg was not found on the host system, so audio cannot play.",
-                        footer="Dhwani • Music Player",
                     )
                 except discord.HTTPException:
                     pass
@@ -661,7 +654,6 @@ class MusicCog(commands.Cog, name="Music"):
                                 channel,
                                 "Skipped Unplayable Track",
                                 f"Could not play **{next_track.title}**: {exc}",
-                                footer="Dhwani • Music Player",
                             )
                         except discord.HTTPException:
                             pass
@@ -692,7 +684,6 @@ class MusicCog(commands.Cog, name="Music"):
                                 channel,
                                 "Audio Playback Error",
                                 f"FFmpeg could not start playback: {exc}",
-                                footer="Dhwani • Music Player",
                             )
                         except discord.HTTPException:
                             pass
@@ -861,7 +852,6 @@ class MusicCog(commands.Cog, name="Music"):
             ctx,
             "Joined Voice Channel",
             f"Connected to {vc.channel.mention}.\n{suffix}",
-            footer="Dhwani • Music Player",
         )
 
     @commands.hybrid_command(
@@ -882,7 +872,6 @@ class MusicCog(commands.Cog, name="Music"):
                 ctx,
                 "24/7 Mode Enabled",
                 "Dhwani will now stay in the voice channel indefinitely (5-minute auto-disconnect disabled).",
-                footer="Dhwani • Music Player",
             )
         else:
             vc = ctx.guild.voice_client
@@ -892,7 +881,6 @@ class MusicCog(commands.Cog, name="Music"):
                 ctx,
                 "24/7 Mode Disabled",
                 f"5-minute inactivity auto-disconnect is back on for **{ctx.guild.name}**.",
-                footer="Dhwani • Music Player",
             )
 
     @commands.hybrid_command(
@@ -922,7 +910,6 @@ class MusicCog(commands.Cog, name="Music"):
                 ctx,
                 "Queue Full",
                 f"The queue is full (max {MAX_QUEUE_SIZE} tracks).",
-                footer="Dhwani • Music Player",
             )
             return
 
@@ -954,7 +941,6 @@ class MusicCog(commands.Cog, name="Music"):
                 ctx,
                 "Could Not Load Track",
                 str(exc),
-                footer="Dhwani • Music Player",
             )
             return
 
@@ -977,7 +963,6 @@ class MusicCog(commands.Cog, name="Music"):
             ctx,
             "Starting Playback" if was_idle else "Added to Queue",
             msg,
-            footer=f"Dhwani • Requested by {ctx.author.display_name}",
         )
 
         if was_idle:
@@ -991,14 +976,14 @@ class MusicCog(commands.Cog, name="Music"):
         vc = guild.voice_client if guild else None
         if guild is None or not isinstance(vc, discord.VoiceClient) or not vc.is_playing():
             await send_error(
-                ctx, "Not Playing", "Nothing is currently playing.", footer="Dhwani • Music Player"
+                ctx, "Not Playing", "Nothing is currently playing."
             )
             return
 
         vc.pause()
         await self._schedule_inactivity_disconnect(guild.id)
         await self._sync_presence(None)
-        await send_neutral(ctx, "Paused", "Paused playback.", footer="Dhwani • Music Player")
+        await send_neutral(ctx, "Paused", "Paused playback.")
 
     @commands.hybrid_command(name="resume", description="Resume the paused track.")
     @commands.guild_only()
@@ -1008,7 +993,7 @@ class MusicCog(commands.Cog, name="Music"):
         vc = guild.voice_client if guild else None
         if guild is None or not isinstance(vc, discord.VoiceClient) or not vc.is_paused():
             await send_error(
-                ctx, "Not Paused", "Playback is not paused.", footer="Dhwani • Music Player"
+                ctx, "Not Paused", "Playback is not paused."
             )
             return
 
@@ -1016,7 +1001,7 @@ class MusicCog(commands.Cog, name="Music"):
         self._cancel_inactivity_timer(state)
         vc.resume()
         await self._sync_presence(state.current)
-        await send_success(ctx, "Resumed", "Resumed playback.", footer="Dhwani • Music Player")
+        await send_success(ctx, "Resumed", "Resumed playback.")
 
     @commands.hybrid_command(name="skip", description="Skip the current track.")
     @commands.guild_only()
@@ -1031,7 +1016,6 @@ class MusicCog(commands.Cog, name="Music"):
                 ctx,
                 "Nothing Playing",
                 "Nothing is currently playing to skip.",
-                footer="Dhwani • Music Player",
             )
             return
 
@@ -1040,7 +1024,7 @@ class MusicCog(commands.Cog, name="Music"):
         state.skipping = True
         vc.stop()
         await send_neutral(
-            ctx, "Skipped", f"Skipped **{skipped_title}**.", footer="Dhwani • Music Player"
+            ctx, "Skipped", f"Skipped **{skipped_title}**."
         )
 
     @commands.hybrid_command(
@@ -1066,7 +1050,6 @@ class MusicCog(commands.Cog, name="Music"):
                 ctx,
                 "Loop Disabled",
                 f"{_format_loop_label(target_mode)} loop is now **OFF**.",
-                footer="Dhwani • Music Player",
             )
         else:
             state.loop_mode = target_mode
@@ -1079,7 +1062,6 @@ class MusicCog(commands.Cog, name="Music"):
                 ctx,
                 f"Loop Enabled ({_format_loop_label(target_mode)})",
                 desc,
-                footer="Dhwani • Music Player",
             )
 
     @commands.hybrid_command(
@@ -1098,7 +1080,6 @@ class MusicCog(commands.Cog, name="Music"):
                     ctx,
                     "Not Enough Tracks",
                     "Need at least **2** queued tracks to shuffle.",
-                    footer="Dhwani • Music Player",
                 )
                 return
             items = list(state.queue)
@@ -1110,7 +1091,6 @@ class MusicCog(commands.Cog, name="Music"):
             ctx,
             "Queue Shuffled",
             f"Shuffled **{count}** upcoming track(s) in **{ctx.guild.name}**.",
-            footer="Dhwani • Music Player",
         )
 
     @commands.hybrid_command(name="queue", description="Show the current music queue.")
@@ -1126,7 +1106,6 @@ class MusicCog(commands.Cog, name="Music"):
                 ctx,
                 "Queue Empty",
                 f"The queue is currently empty.\n**Loop:** {_format_loop_label(state.loop_mode)}",
-                footer="Dhwani • Music Player",
             )
             return
 
@@ -1159,7 +1138,6 @@ class MusicCog(commands.Cog, name="Music"):
             f"{ctx.guild.name} Music Queue",
             "",
             fields=fields,
-            footer=f"Dhwani • {ctx.guild.name}",
         )
 
     @commands.hybrid_command(
@@ -1175,7 +1153,6 @@ class MusicCog(commands.Cog, name="Music"):
                 ctx,
                 "Not Connected",
                 "Dhwani is not connected to a voice channel.",
-                footer="Dhwani • Music Player",
             )
             return
 
@@ -1197,7 +1174,6 @@ class MusicCog(commands.Cog, name="Music"):
             ctx,
             "Stopped",
             "Stopped playback, cleared the queue, and disconnected.",
-            footer="Dhwani • Music Player",
         )
 
 

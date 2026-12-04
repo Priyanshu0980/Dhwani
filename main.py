@@ -12,7 +12,7 @@ from discord.ext import commands
 from dotenv import load_dotenv
 
 from database import DEFAULT_PREFIX, Database
-from utils.embeds import register_branding_db, send_error, send_info
+from utils.embeds import register_branding_db, send_error
 from utils.logging_hooks import register_logging_db
 
 BOT_NAME = "Dhwani"
@@ -20,6 +20,7 @@ BOT_NAME = "Dhwani"
 INITIAL_EXTENSIONS: tuple[str, ...] = (
     "cogs.setup",
     "cogs.config",
+    "cogs.help",
     "cogs.roles",
     "cogs.vc",
     "cogs.chatmod",
@@ -81,7 +82,7 @@ class DhwaniBot(commands.Bot):
         self._register_core_commands()
 
     async def _global_setup_check(self, ctx: commands.Context[DhwaniBot]) -> bool:
-        """Block guild commands (except ?setup and ?config) until setup_complete is True."""
+        """Block guild commands (except ?setup, ?config, ?ping, ?help) until setup_complete is True."""
         if ctx.guild is None:
             return True
         cmd = ctx.command
@@ -90,7 +91,7 @@ class DhwaniBot(commands.Bot):
             if (cmd is not None and cmd.root_parent is not None)
             else (cmd.name if cmd is not None else "")
         )
-        if root in {"setup", "config"}:
+        if root in {"setup", "config", "ping", "help"}:
             return True
         if await self.db.is_setup_complete(ctx.guild.id):
             return True
@@ -111,7 +112,7 @@ class DhwaniBot(commands.Bot):
             if root_parent is not None
             else (cmd.name if cmd is not None else "")
         )
-        if root in {"setup", "config"}:
+        if root in {"setup", "config", "ping", "help"}:
             return True
         if await self.db.is_setup_complete(interaction.guild.id):
             return True
@@ -127,84 +128,6 @@ class DhwaniBot(commands.Bot):
         async def ping_command(ctx: commands.Context[DhwaniBot]) -> None:
             latency_ms = round(self.latency * 1000)
             await ctx.send(f"Pong! {latency_ms}ms")
-
-        @self.hybrid_command(
-            name="help",
-            description="See everything Dhwani can do in this server.",
-        )
-        async def help_command(ctx: commands.Context[DhwaniBot]) -> None:
-            if ctx.guild is not None:
-                prefixes = await self.db.get_prefixes_ordered(ctx.guild.id)
-                primary = prefixes[0]
-                prefix_display = ", ".join(f"`{p}`" for p in prefixes)
-                server_label = ctx.guild.name
-            else:
-                primary = DEFAULT_PREFIX
-                prefix_display = f"`{DEFAULT_PREFIX}`"
-                server_label = "Discord"
-
-            await send_info(
-                ctx,
-                f"{self.bot_name} — Command Guide",
-                (
-                    f"Hey! I'm **{self.bot_name}**, hanging out in **{server_label}**.\n"
-                    f"Active prefixes: {prefix_display} (or `/` slash commands)"
-                ),
-                fields=[
-                    (
-                        "Music & Voice",
-                        (
-                            f"`{primary}join` • `{primary}247` • `{primary}play <query/url>`\n"
-                            f"`{primary}play sp <query>` (Spotify) • `{primary}play yt <query>` (YouTube)\n"
-                            f"`{primary}loop [track|queue]` • `{primary}shuffle` • `{primary}pause` • `{primary}resume` • `{primary}skip` • `{primary}queue` • `{primary}stop`"
-                        ),
-                    ),
-                    (
-                        "Role Management (`?role` & `?config`)",
-                        (
-                            f"`{primary}role add @user` • `{primary}role remove @user` (interactive dropdowns)\n"
-                            f"`{primary}<bind_name> @user` (instant toggle for Mod / Binded roles)\n"
-                            f"`{primary}config` • `{primary}config bot-admin @user` • `{primary}config management @role`\n"
-                            f"`{primary}config mod @role <name>` • `{primary}config mod-add/@remove` • `{primary}config role @role [name]`"
-                        ),
-                    ),
-                    (
-                        "Voice Channel Controls (`?vc*`)",
-                        (
-                            f"`{primary}vcreq @user` • `{primary}vcinv @user` (member VC requests)\n"
-                            f"`{primary}vcpull @user` • `{primary}vcdrag @user #vc` • `{primary}vcdragme @user` • `{primary}vcdc @user`\n"
-                            f"`{primary}vcmute` / `vcunmute` • `{primary}vcdeaf` / `vcundeaf` • `{primary}vcban` / `vcunban` • `{primary}vchistory @user`\n"
-                            f"`{primary}vcpullall #vc` • `{primary}vcbomb @user` • `{primary}vcbomb stop @user` (Admin+)"
-                        ),
-                    ),
-                    (
-                        "Chat Moderation & Cases (`?warn`, `?mute`, `?jail`, `?cases`)",
-                        (
-                            f"`{primary}warn @user <reason>` • `{primary}unwarn @user <id>` • `{primary}warnings @user`\n"
-                            f"`{primary}mute @user [dur] [reason]` • `{primary}unmute` • `{primary}jail` • `{primary}unjail`\n"
-                            f"`{primary}purge <1-50>` • `{primary}purge @user <1-50>` • `{primary}purge bots <1-50>` • `{primary}chathistory @user`\n"
-                            f"`{primary}cases @user` (Management+) • `{primary}lock` • `{primary}unlock` • `{primary}setup` (Admin+)"
-                        ),
-                    ),
-                    (
-                        "Prefixes, Branding & AI Config (Admins)",
-                        (
-                            f"`{primary}prefix add <p>` • `{primary}prefix set <p>` • `{primary}prefix remove <p>` • `{primary}prefix list`\n"
-                            f"`{primary}brand avatar/banner/bio/color/footer/reset`\n"
-                            f"`{primary}activate [#channel]` • `{primary}disable [#channel]` • `{primary}proactive on/off`"
-                        ),
-                    ),
-                    (
-                        "Utility, AFK & Chat",
-                        (
-                            f"`{primary}afk [reason]` • `{primary}nick [@user] [name/reset]` • `{primary}ping`\n"
-                            f"`{primary}avatar` (`av`) • `{primary}banner` • `{primary}serveravatar` (`sav`) • `{primary}serverbanner` (`sbanner`)\n"
-                            "Tag me, reply to me, or mention 'Dhwani' anywhere."
-                        ),
-                    ),
-                ],
-                footer=f"{self.bot_name} • {server_label}",
-            )
 
     async def set_default_presence(self) -> None:
         """Set Dhwani's default listening status."""
@@ -311,7 +234,6 @@ class DhwaniBot(commands.Bot):
                 ctx,
                 "Command Error",
                 message,
-                footer=f"{self.bot_name} • {footer_scope}",
             )
         except discord.HTTPException:
             logger.debug("Could not send error response for command %s.", ctx.command)
@@ -348,7 +270,6 @@ class DhwaniBot(commands.Bot):
                 interaction,
                 "Command Error",
                 message,
-                footer=f"{self.bot_name} • {footer_scope}",
             )
         except discord.HTTPException:
             logger.debug("Could not send error response to interaction %s.", interaction.id)

@@ -62,7 +62,6 @@ class AfkCog(commands.Cog, name="AFK"):
             ctx,
             "AFK Set",
             f"{ctx.author.mention} is now AFK: **{clean_reason}**\nSince <t:{ts}:R>",
-            footer="Dhwani • AFK System",
         )
 
     @commands.Cog.listener("on_message")
@@ -114,7 +113,6 @@ class AfkCog(commands.Cog, name="AFK"):
                         "Welcome Back",
                         "\n".join(lines),
                         fields=fields,
-                        footer="Dhwani • AFK System",
                         reply=True,
                     )
                 except discord.HTTPException:
@@ -167,7 +165,6 @@ class AfkCog(commands.Cog, name="AFK"):
                     message,
                     "User AFK",
                     "\n".join(afk_notices),
-                    footer="Dhwani • AFK System",
                     reply=True,
                 )
             except discord.HTTPException:

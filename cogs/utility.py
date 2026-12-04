@@ -41,7 +41,6 @@ class UtilityCog(commands.Cog, name="Utility"):
                 responder,
                 "Permission Denied",
                 "Only the **Server Owner**, **Server Administrators**, **Management**, or configured **Mod Roles** can change nicknames.",
-                footer="Dhwani • Nickname Manager",
             )
             return
 
@@ -50,7 +49,6 @@ class UtilityCog(commands.Cog, name="Utility"):
                 responder,
                 "Cannot Change Owner Nickname",
                 "Discord doesn't allow bots to change the Server Owner's nickname.",
-                footer="Dhwani • Nickname Manager",
             )
             return
 
@@ -59,7 +57,6 @@ class UtilityCog(commands.Cog, name="Utility"):
                 responder,
                 "Bot Missing Permission",
                 "Dhwani needs the **Manage Nicknames** permission in this server.",
-                footer="Dhwani • Nickname Manager",
             )
             return
 
@@ -68,7 +65,6 @@ class UtilityCog(commands.Cog, name="Utility"):
                 responder,
                 "Role Hierarchy Conflict",
                 f"Dhwani's highest role ({guild.me.top_role.mention}) must be strictly higher than {target.mention}'s highest role.",
-                footer="Dhwani • Nickname Manager",
             )
             return
 
@@ -80,7 +76,6 @@ class UtilityCog(commands.Cog, name="Utility"):
                     responder,
                     "Role Hierarchy Conflict",
                     f"Your highest role must be strictly higher than {target.mention}'s highest role.",
-                    footer="Dhwani • Nickname Manager",
                 )
                 return
 
@@ -94,7 +89,6 @@ class UtilityCog(commands.Cog, name="Utility"):
                 responder,
                 "Nickname Too Long",
                 f"Nicknames cannot exceed {MAX_NICKNAME_LENGTH} characters (got {len(new_nick)}).",
-                footer="Dhwani • Nickname Manager",
             )
             return
 
@@ -109,7 +103,6 @@ class UtilityCog(commands.Cog, name="Utility"):
                 responder,
                 "Permission Error",
                 f"Discord rejected the nickname update for {target.mention}.",
-                footer="Dhwani • Nickname Manager",
             )
             return
         except discord.HTTPException as exc:
@@ -118,7 +111,6 @@ class UtilityCog(commands.Cog, name="Utility"):
                 responder,
                 "Discord API Error",
                 f"Could not update nickname: {exc}",
-                footer="Dhwani • Nickname Manager",
             )
             return
 
@@ -140,7 +132,6 @@ class UtilityCog(commands.Cog, name="Utility"):
             responder,
             "Nickname Updated",
             desc,
-            footer=f"Dhwani • Updated by {invoker.display_name}",
         )
 
     @commands.command(
@@ -181,7 +172,6 @@ class UtilityCog(commands.Cog, name="Utility"):
                     ctx,
                     "Member Not Found",
                     "Could not find that member in this server.",
-                    footer="Dhwani • Nickname Manager",
                 )
                 return
             nickname_part = parts[1] if len(parts) > 1 else None
@@ -240,7 +230,6 @@ class UtilityCog(commands.Cog, name="Utility"):
             f"Global Avatar — {target.display_name}",
             f"[Open High-Res (1024px)]({asset.url})",
             image_url=asset.url,
-            footer=f"Dhwani • Requested by {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -261,7 +250,6 @@ class UtilityCog(commands.Cog, name="Utility"):
                 ctx,
                 "Could Not Fetch User",
                 f"Failed to fetch profile banner: {exc}",
-                footer="Dhwani • Profile Viewer",
             )
             return
 
@@ -270,7 +258,6 @@ class UtilityCog(commands.Cog, name="Utility"):
                 ctx,
                 f"Global Banner — {fetched.display_name}",
                 f"{fetched.mention} does not have a global Discord profile banner set.",
-                footer=f"Dhwani • Requested by {ctx.author.display_name}",
             )
             return
 
@@ -280,7 +267,6 @@ class UtilityCog(commands.Cog, name="Utility"):
             f"Global Banner — {fetched.display_name}",
             f"[Open High-Res (1024px)]({banner_url})",
             image_url=banner_url,
-            footer=f"Dhwani • Requested by {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -308,7 +294,6 @@ class UtilityCog(commands.Cog, name="Utility"):
                 f"Server Avatar — {target.display_name}",
                 f"[Open High-Res (1024px)]({url})",
                 image_url=url,
-                footer=f"Dhwani • {ctx.guild.name}",
             )
             return
 
@@ -321,7 +306,6 @@ class UtilityCog(commands.Cog, name="Utility"):
                 f"and is using their [default global avatar]({global_asset.url}) instead."
             ),
             image_url=global_asset.url,
-            footer=f"Dhwani • {ctx.guild.name}",
         )
 
     @commands.hybrid_command(
@@ -355,7 +339,6 @@ class UtilityCog(commands.Cog, name="Utility"):
                 ctx,
                 f"Server Banner — {target.display_name}",
                 f"{target.mention} does not have a server-specific banner set in **{ctx.guild.name}**.",
-                footer=f"Dhwani • {ctx.guild.name}",
             )
             return
 
@@ -365,7 +348,6 @@ class UtilityCog(commands.Cog, name="Utility"):
             f"Server Banner — {target.display_name}",
             f"[Open High-Res (1024px)]({url})",
             image_url=url,
-            footer=f"Dhwani • {ctx.guild.name}",
         )
 
 

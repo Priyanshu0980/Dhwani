@@ -144,7 +144,6 @@ class RoleActionView(discord.ui.View):
                 embed=error_embed(
                     "Member Left",
                     "That member is no longer in this server.",
-                    footer="Dhwani • Role Manager",
                 ),
                 view=self,
             )
@@ -157,7 +156,6 @@ class RoleActionView(discord.ui.View):
                 embed=error_embed(
                     "Bot Missing Permission",
                     "Dhwani needs the **Manage Roles** permission in this server.",
-                    footer="Dhwani • Role Manager",
                 ),
                 view=self,
             )
@@ -191,7 +189,7 @@ class RoleActionView(discord.ui.View):
                 else "Skipped roles: " + "; ".join(skipped)
             )
             await interaction.response.edit_message(
-                embed=info_embed("No Changes Applied", msg, footer="Dhwani • Role Manager"),
+                embed=info_embed("No Changes Applied", msg),
                 view=self,
             )
             self.stop()
@@ -211,7 +209,6 @@ class RoleActionView(discord.ui.View):
                 embed=error_embed(
                     "Permission Error",
                     "Discord rejected the role update. Check Dhwani's role position.",
-                    footer="Dhwani • Role Manager",
                 ),
                 view=self,
             )
@@ -224,7 +221,6 @@ class RoleActionView(discord.ui.View):
                 embed=error_embed(
                     "Discord API Error",
                     f"Role update failed: {exc}",
-                    footer="Dhwani • Role Manager",
                 ),
                 view=self,
             )
@@ -255,7 +251,6 @@ class RoleActionView(discord.ui.View):
             embed=result_embed_fn(
                 f"Roles {verb}",
                 desc,
-                footer=f"Dhwani • Staff: {interaction.user.display_name}",
                 guild_id=guild.id,
             ),
             view=self,
@@ -350,7 +345,6 @@ class RolesCog(commands.Cog, name="Roles"):
                 message.channel,
                 "Role Not Found",
                 f"The role bound to `{bind_name}` (`{role_id}`) no longer exists in **{guild.name}**.",
-                footer="Dhwani • Role Manager",
             )
             return
 
@@ -359,7 +353,6 @@ class RolesCog(commands.Cog, name="Roles"):
                 message.channel,
                 "Bot Missing Permission",
                 "Dhwani needs the **Manage Roles** permission in this server.",
-                footer="Dhwani • Role Manager",
             )
             return
 
@@ -369,7 +362,6 @@ class RolesCog(commands.Cog, name="Roles"):
                 message.channel,
                 "Role Blocked",
                 safety_reason or "This role cannot be modified by Dhwani.",
-                footer="Dhwani • Role Manager",
             )
             return
 
@@ -391,7 +383,6 @@ class RolesCog(commands.Cog, name="Roles"):
                 message.channel,
                 "Permission Error",
                 f"Discord rejected the role update for {target_role.mention}. Check Dhwani's role position.",
-                footer="Dhwani • Role Manager",
             )
             return
         except discord.HTTPException as exc:
@@ -400,7 +391,6 @@ class RolesCog(commands.Cog, name="Roles"):
                 message.channel,
                 "Discord API Error",
                 f"Could not update role: {exc}",
-                footer="Dhwani • Role Manager",
             )
             return
 
@@ -419,7 +409,6 @@ class RolesCog(commands.Cog, name="Roles"):
             message.channel,
             title,
             f"{target_role.mention} (`{bind_name}`) has been **{verb}** {target_member.mention}.",
-            footer=f"Dhwani • Staff: {invoker.display_name}",
         )
 
     # ------------------------------------------------------------------
@@ -464,7 +453,6 @@ class RolesCog(commands.Cog, name="Roles"):
                     message.channel,
                     "Permission Denied",
                     "Only the **Server Owner**, **Server Administrators**, or **Management Roles** can toggle Mod roles.",
-                    footer="Dhwani • Role Manager",
                 )
                 return
 
@@ -476,7 +464,6 @@ class RolesCog(commands.Cog, name="Roles"):
                     message.channel,
                     "Missing Member",
                     f"Mention a valid member: `{matched_prefix}{mod_entry.bind_name} @user`",
-                    footer="Dhwani • Role Manager",
                 )
                 return
 
@@ -506,7 +493,6 @@ class RolesCog(commands.Cog, name="Roles"):
                     message.channel,
                     "Permission Denied",
                     f"You are not authorized to assign `{binded_entry.bind_name}`.",
-                    footer="Dhwani • Role Manager",
                 )
                 return
 
@@ -516,7 +502,6 @@ class RolesCog(commands.Cog, name="Roles"):
                 message.channel,
                 "Missing Member",
                 f"Mention a valid member: `{matched_prefix}{binded_entry.bind_name} @user`",
-                footer="Dhwani • Role Manager",
             )
             return
 
@@ -552,7 +537,6 @@ class RolesCog(commands.Cog, name="Roles"):
                 f"`{p}role remove @user` — Open a dropdown of roles you can remove from `@user`\n"
                 f"`{p}<bind_name> @user` — Instantly toggle a bound role on `@user`"
             ),
-            footer="Dhwani • Role Manager",
         )
 
     @role_group.command(
@@ -592,7 +576,6 @@ class RolesCog(commands.Cog, name="Roles"):
                 ctx,
                 "Permission Denied",
                 "You do not have permission to manage any roles (or none are configured for your tier).",
-                footer="Dhwani • Role Manager",
             )
             return
 
@@ -617,7 +600,7 @@ class RolesCog(commands.Cog, name="Roles"):
             desc = f"Select role(s) to **remove** from {member.mention}, then click **Submit**."
 
         if not candidates:
-            await send_info(ctx, "No Roles Available", empty_msg, footer="Dhwani • Role Manager")
+            await send_info(ctx, "No Roles Available", empty_msg)
             return
 
         view = RoleActionView(
@@ -632,7 +615,6 @@ class RolesCog(commands.Cog, name="Roles"):
             embed=info_embed(
                 title,
                 desc,
-                footer=f"Dhwani • Requested by {ctx.author.display_name}",
             ),
             view=view,
         )

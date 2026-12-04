@@ -1,4 +1,4 @@
-"""Shared public Discord Components V2 card and embed helpers with per-guild branding."""
+"""Shared public Discord Components V2 card and embed helpers with per-guild accent color."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ COLOR_ERROR = 0xE74C3C
 COLOR_INFO = 0x3498DB
 COLOR_NEUTRAL = 0xF1C40F
 
-DEFAULT_FOOTER = "Dhwani"
+DEFAULT_FOOTER = ""
 
 FieldSpec = tuple[str, str] | tuple[str, str, bool]
 
@@ -26,6 +26,7 @@ def _unpack_field(field: FieldSpec) -> tuple[str, str, bool]:
         return name, value, bool(inline)
     name, value = field
     return name, value, False
+
 
 HAS_COMPONENTS_V2: bool = all(
     hasattr(discord.ui, attr)
@@ -39,7 +40,7 @@ _branding_db: Database | None = None
 
 
 def register_branding_db(db: Database | None) -> None:
-    """Register the active Database instance for automatic per-guild branding."""
+    """Register the active Database instance for per-guild accent color branding."""
     global _branding_db
     _branding_db = db
 
@@ -58,28 +59,20 @@ def _extract_guild_id(target: Any) -> int | None:
 
 
 def _resolve_branding(
-    guild_id: int | None, color: int, footer: str
+    guild_id: int | None, color: int, footer: str | None
 ) -> tuple[int, str]:
+    resolved_footer = (footer or "").strip()
     if guild_id is None or _branding_db is None:
-        return color, footer
+        return color, resolved_footer
     branding = _branding_db.get_branding_cached(guild_id)
     if branding is None:
-        return color, footer
+        return color, resolved_footer
 
     resolved_color = (
         branding.accent_color
         if (branding.accent_color is not None and color in (COLOR_INFO, COLOR_NEUTRAL))
         else color
     )
-    resolved_footer = footer
-    if branding.footer_text:
-        if not footer or footer == DEFAULT_FOOTER:
-            resolved_footer = branding.footer_text
-        elif footer.startswith(f"{DEFAULT_FOOTER} • "):
-            suffix = footer[len(f"{DEFAULT_FOOTER} • ") :]
-            resolved_footer = f"{branding.footer_text} • {suffix}"
-        else:
-            resolved_footer = branding.footer_text
     return resolved_color, resolved_footer
 
 
@@ -89,7 +82,7 @@ def _make_embed(
     color: int,
     *,
     fields: Sequence[FieldSpec] | None = None,
-    footer: str = DEFAULT_FOOTER,
+    footer: str | None = DEFAULT_FOOTER,
     thumbnail_url: str | None = None,
     image_url: str | None = None,
     guild_id: int | None = None,
@@ -97,7 +90,7 @@ def _make_embed(
     resolved_color, resolved_footer = _resolve_branding(guild_id, color, footer)
     embed = discord.Embed(
         title=title,
-        description=description or None,
+        description=description.strip() if description else None,
         color=discord.Color(resolved_color),
     )
     if fields:
@@ -118,7 +111,7 @@ def success_embed(
     description: str,
     *,
     fields: Sequence[FieldSpec] | None = None,
-    footer: str = DEFAULT_FOOTER,
+    footer: str | None = DEFAULT_FOOTER,
     thumbnail_url: str | None = None,
     image_url: str | None = None,
     guild_id: int | None = None,
@@ -141,12 +134,12 @@ def error_embed(
     description: str,
     *,
     fields: Sequence[FieldSpec] | None = None,
-    footer: str = DEFAULT_FOOTER,
+    footer: str | None = DEFAULT_FOOTER,
     thumbnail_url: str | None = None,
     image_url: str | None = None,
     guild_id: int | None = None,
 ) -> discord.Embed:
-    """Create a Red (0xE74C3C) embed for errors and critical alerts."""
+    """Create a Red (0xE74C3C) embed for errors and alerts."""
     return _make_embed(
         title,
         description,
@@ -164,7 +157,7 @@ def info_embed(
     description: str,
     *,
     fields: Sequence[FieldSpec] | None = None,
-    footer: str = DEFAULT_FOOTER,
+    footer: str | None = DEFAULT_FOOTER,
     thumbnail_url: str | None = None,
     image_url: str | None = None,
     guild_id: int | None = None,
@@ -187,7 +180,7 @@ def neutral_embed(
     description: str,
     *,
     fields: Sequence[FieldSpec] | None = None,
-    footer: str = DEFAULT_FOOTER,
+    footer: str | None = DEFAULT_FOOTER,
     thumbnail_url: str | None = None,
     image_url: str | None = None,
     guild_id: int | None = None,
@@ -210,7 +203,7 @@ def warning_embed(
     description: str,
     *,
     fields: Sequence[FieldSpec] | None = None,
-    footer: str = DEFAULT_FOOTER,
+    footer: str | None = DEFAULT_FOOTER,
     thumbnail_url: str | None = None,
     image_url: str | None = None,
     guild_id: int | None = None,
@@ -234,18 +227,18 @@ def build_card_view(
     color: int,
     *,
     fields: Sequence[FieldSpec] | None = None,
-    footer: str = DEFAULT_FOOTER,
+    footer: str | None = DEFAULT_FOOTER,
     thumbnail_url: str | None = None,
     image_url: str | None = None,
     guild_id: int | None = None,
 ) -> discord.ui.LayoutView | None:
-    """Build a Discord Components V2 LayoutView card when supported by discord.py."""
+    """Build a compact Discord Components V2 LayoutView card when supported."""
     if not HAS_COMPONENTS_V2:
         return None
 
     resolved_color, resolved_footer = _resolve_branding(guild_id, color, footer)
     items: list[Any] = []
-    header_md = f"### {title}" if title else ""
+    header_md = f"**{title}**" if title else ""
     body_md = description.strip() if description else ""
 
     if (
@@ -253,7 +246,7 @@ def build_card_view(
         and hasattr(discord.ui, "Section")
         and hasattr(discord.ui, "Thumbnail")
     ):
-        section_texts = [t for t in (header_md, body_md) if t]
+        section_texts = [t for t in (f"### {title}" if title else "", body_md) if t]
         if not section_texts:
             section_texts = ["\u200b"]
         items.append(
@@ -263,26 +256,22 @@ def build_card_view(
             )
         )
     else:
-        if header_md:
-            items.append(discord.ui.TextDisplay(header_md))
-        if body_md:
-            if header_md:
-                items.append(
-                    discord.ui.Separator(
-                        visible=True, spacing=discord.SeparatorSpacing.small
-                    )
-                )
-            items.append(discord.ui.TextDisplay(body_md))
+        top_block = "\n".join(part for part in (f"### {title}" if title else "", body_md) if part)
+        if top_block:
+            items.append(discord.ui.TextDisplay(top_block))
 
     if fields:
-        items.append(
-            discord.ui.Separator(
-                visible=True, spacing=discord.SeparatorSpacing.small
-            )
-        )
+        field_lines = []
         for field in fields:
             name, value, _inline = _unpack_field(field)
-            items.append(discord.ui.TextDisplay(f"**{name}**\n{value}"))
+            field_lines.append(f"**{name}**\n{value}")
+        if items:
+            items.append(
+                discord.ui.Separator(
+                    visible=True, spacing=discord.SeparatorSpacing.small
+                )
+            )
+        items.append(discord.ui.TextDisplay("\n".join(field_lines)))
 
     if image_url:
         if HAS_MEDIA_GALLERY:
@@ -293,11 +282,6 @@ def build_card_view(
             items.append(discord.ui.TextDisplay(f"[View Image]({image_url})"))
 
     if resolved_footer:
-        items.append(
-            discord.ui.Separator(
-                visible=True, spacing=discord.SeparatorSpacing.small
-            )
-        )
         items.append(discord.ui.TextDisplay(f"-# {resolved_footer}"))
 
     container = discord.ui.Container(
@@ -342,7 +326,7 @@ async def send_card(
     description: str,
     color: int,
     fields: Sequence[FieldSpec] | None = None,
-    footer: str = DEFAULT_FOOTER,
+    footer: str | None = DEFAULT_FOOTER,
     thumbnail_url: str | None = None,
     image_url: str | None = None,
     view: discord.ui.View | None = None,
@@ -406,7 +390,7 @@ async def send_success(
     description: str,
     *,
     fields: Sequence[FieldSpec] | None = None,
-    footer: str = DEFAULT_FOOTER,
+    footer: str | None = DEFAULT_FOOTER,
     reply: bool = False,
 ) -> discord.Message | None:
     return await send_card(
@@ -426,7 +410,7 @@ async def send_error(
     description: str,
     *,
     fields: Sequence[FieldSpec] | None = None,
-    footer: str = DEFAULT_FOOTER,
+    footer: str | None = DEFAULT_FOOTER,
     reply: bool = False,
 ) -> discord.Message | None:
     return await send_card(
@@ -446,7 +430,7 @@ async def send_info(
     description: str,
     *,
     fields: Sequence[FieldSpec] | None = None,
-    footer: str = DEFAULT_FOOTER,
+    footer: str | None = DEFAULT_FOOTER,
     thumbnail_url: str | None = None,
     image_url: str | None = None,
     reply: bool = False,
@@ -470,7 +454,7 @@ async def send_neutral(
     description: str,
     *,
     fields: Sequence[FieldSpec] | None = None,
-    footer: str = DEFAULT_FOOTER,
+    footer: str | None = DEFAULT_FOOTER,
     reply: bool = False,
 ) -> discord.Message | None:
     return await send_card(

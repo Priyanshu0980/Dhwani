@@ -635,140 +635,136 @@ class ChatCog(commands.Cog, name="Chat"):
             return "dead chat fr, what are u up to rn?"
 
     # ------------------------------------------------------------------
-    # Channel Activation & Proactive Toggle Hybrid Commands
+    # Channel Activation & Proactive Toggle Slash-Only Commands
     # ------------------------------------------------------------------
 
-    @commands.hybrid_command(
+    async def _require_chat_config_admin(
+        self, interaction: discord.Interaction
+    ) -> bool:
+        if interaction.guild is None:
+            await send_error(
+                interaction,
+                "Server Only",
+                "This command can only be used inside a server.",
+            )
+            return False
+        if not (
+            is_server_admin_or_owner(interaction.guild, interaction.user)
+            or await is_bot_admin(self.bot, interaction.guild, interaction.user)
+        ):
+            await send_error(
+                interaction,
+                "Permission Denied",
+                "Only **Server Admins**, **Bot Admins**, or the **Server Owner** can configure AI chat.",
+            )
+            return False
+        return True
+
+    @app_commands.command(
         name="activate",
         description="Activate Dhwani to chime in selectively in a channel without @mentions.",
     )
-    @commands.guild_only()
+    @app_commands.guild_only()
     @app_commands.describe(
         channel="Channel to activate (defaults to the current channel)."
     )
     async def activate_channel(
         self,
-        ctx: commands.Context[DhwaniBot],
+        interaction: discord.Interaction,
         channel: discord.TextChannel | None = None,
     ) -> None:
-        if ctx.guild is None:
-            return
-        if not (
-            is_server_admin_or_owner(ctx.guild, ctx.author)
-            or await is_bot_admin(self.bot, ctx.guild, ctx.author)
-        ):
-            await send_error(
-                ctx,
-                "Permission Denied",
-                "Only **Server Admins**, **Bot Admins**, or the **Server Owner** can activate chat channels.",
-            )
+        if not await self._require_chat_config_admin(interaction) or interaction.guild is None:
             return
 
-        target = channel or ctx.channel
+        target = channel or interaction.channel
         if not isinstance(target, discord.TextChannel):
             await send_error(
-                ctx, "Invalid Channel", "Please specify a standard server text channel."
+                interaction,
+                "Invalid Channel",
+                "Please specify a standard server text channel.",
             )
             return
 
-        added = await self.bot.db.add_chat_channel(ctx.guild.id, target.id)
-        self._last_channel_activity[(ctx.guild.id, target.id)] = time.time()
+        added = await self.bot.db.add_chat_channel(interaction.guild.id, target.id)
+        self._last_channel_activity[(interaction.guild.id, target.id)] = time.time()
         if added:
             await send_success(
-                ctx,
+                interaction,
                 "Chat Channel Activated",
                 f"Dhwani will now follow conversation in {target.mention} and chime in naturally.",
             )
         else:
             await send_neutral(
-                ctx,
+                interaction,
                 "Already Activated",
                 f"Dhwani is already active in {target.mention}.",
             )
 
-    @commands.hybrid_command(
+    @app_commands.command(
         name="disable",
         description="Disable Dhwani's auto-chat in a channel (mentions/replies still work).",
     )
-    @commands.guild_only()
+    @app_commands.guild_only()
     @app_commands.describe(
         channel="Channel to disable (defaults to the current channel)."
     )
     async def disable_channel(
         self,
-        ctx: commands.Context[DhwaniBot],
+        interaction: discord.Interaction,
         channel: discord.TextChannel | None = None,
     ) -> None:
-        if ctx.guild is None:
-            return
-        if not (
-            is_server_admin_or_owner(ctx.guild, ctx.author)
-            or await is_bot_admin(self.bot, ctx.guild, ctx.author)
-        ):
-            await send_error(
-                ctx,
-                "Permission Denied",
-                "Only **Server Admins**, **Bot Admins**, or the **Server Owner** can disable chat channels.",
-            )
+        if not await self._require_chat_config_admin(interaction) or interaction.guild is None:
             return
 
-        target = channel or ctx.channel
+        target = channel or interaction.channel
         if not isinstance(target, discord.TextChannel):
             await send_error(
-                ctx, "Invalid Channel", "Please specify a standard server text channel."
+                interaction,
+                "Invalid Channel",
+                "Please specify a standard server text channel.",
             )
             return
 
-        removed = await self.bot.db.remove_chat_channel(ctx.guild.id, target.id)
-        self._last_channel_activity.pop((ctx.guild.id, target.id), None)
+        removed = await self.bot.db.remove_chat_channel(interaction.guild.id, target.id)
+        self._last_channel_activity.pop((interaction.guild.id, target.id), None)
         if removed:
             await send_neutral(
-                ctx,
+                interaction,
                 "Chat Channel Disabled",
                 f"Dhwani will stop auto-chiming in {target.mention}. Tagging or replying to her still works!",
             )
         else:
             await send_error(
-                ctx,
+                interaction,
                 "Not Activated",
                 f"{target.mention} was not an activated chat channel.",
             )
 
-    @commands.hybrid_command(
+    @app_commands.command(
         name="proactive",
         description="Toggle Dhwani's proactive online pings in quiet activated channels (on/off).",
     )
-    @commands.guild_only()
+    @app_commands.guild_only()
     @app_commands.describe(mode="Turn proactive pings 'on' or 'off'.")
     async def proactive_cmd(
         self,
-        ctx: commands.Context[DhwaniBot],
+        interaction: discord.Interaction,
         mode: Literal["on", "off"],
     ) -> None:
-        if ctx.guild is None:
-            return
-        if not (
-            is_server_admin_or_owner(ctx.guild, ctx.author)
-            or await is_bot_admin(self.bot, ctx.guild, ctx.author)
-        ):
-            await send_error(
-                ctx,
-                "Permission Denied",
-                "Only **Server Admins**, **Bot Admins**, or the **Server Owner** can toggle proactive pings.",
-            )
+        if not await self._require_chat_config_admin(interaction) or interaction.guild is None:
             return
 
         enabled = mode.lower() == "on"
-        await self.bot.db.set_proactive_enabled(ctx.guild.id, enabled)
+        await self.bot.db.set_proactive_enabled(interaction.guild.id, enabled)
         if enabled:
             await send_success(
-                ctx,
+                interaction,
                 "Proactive Mode Enabled",
                 "If an activated chat channel is quiet for 2+ hours, Dhwani may occasionally ping a random online member (4-hour cooldown).",
             )
         else:
             await send_neutral(
-                ctx,
+                interaction,
                 "Proactive Mode Disabled",
                 "Dhwani will no longer proactively ping members when chat goes quiet.",
             )

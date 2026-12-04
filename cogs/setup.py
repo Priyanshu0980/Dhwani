@@ -157,7 +157,6 @@ class SetupCog(commands.Cog, name="Setup"):
             ctx,
             f"Active Prefixes — {ctx.guild.name}",
             "\n".join(lines),
-            footer=f"Dhwani • {len(prefixes)}/3 prefixes active",
         )
 
 

@@ -76,7 +76,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Permission Denied",
                 "Only the **Server Owner**, **Server Administrators**, and **Bot Admins** can use `?config` commands.",
-                footer="Dhwani • Configuration",
             )
             return False
         return True
@@ -99,7 +98,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Invalid Bind Name",
                 "Bind name must be 1–40 characters with no spaces or commas (e.g. `media`, `trial-mod`).",
-                footer="Dhwani • Configuration",
             )
             return None
 
@@ -108,7 +106,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Command Collision",
                 f"`{clean}` matches a built-in bot command or alias. Choose a different bind name.",
-                footer="Dhwani • Configuration",
             )
             return None
 
@@ -120,7 +117,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Duplicate Bind Name",
                 f"`{clean}` is already bound to a {tier_label} (<@&{owner[1]}>) in this server.",
-                footer="Dhwani • Configuration",
             )
             return None
 
@@ -150,21 +146,6 @@ class ConfigCog(commands.Cog, name="Config"):
 
         admin_items = [f"<@{uid}>" for uid in settings.bot_admins]
         mgmt_items = [_fmt_role(rid) for rid in settings.management_roles]
-        mod_items = [
-            f"• `{entry.bind_name}` -> {_fmt_role(entry.role_id)}"
-            for entry in settings.mod_roles
-        ]
-        binded_items = [
-            f"• `{entry.bind_name}` -> {_fmt_role(entry.role_id)}"
-            for entry in settings.binded_roles
-        ]
-        vc_mod_items = [_fmt_role(rid) for rid in settings.vc_mod_roles]
-        chat_mod_items = [_fmt_role(rid) for rid in settings.chat_mod_roles]
-        jail_display = (
-            _fmt_role(settings.jail_role_id)
-            if settings.jail_role_id is not None
-            else "None configured"
-        )
 
         def _fmt_ch(cid: int | None) -> str:
             if cid is None:
@@ -177,25 +158,19 @@ class ConfigCog(commands.Cog, name="Config"):
         await send_info(
             ctx,
             f"Server Configuration — {guild.name}",
-            f"Strict hierarchy: **Dhwani > Management > Mod > Binded Perks**\n**Setup Status:** {setup_label}",
+            f"**Setup:** {setup_label}",
             fields=[
                 ("Bot Admins", _format_inline_truncated(admin_items)),
                 ("Management Roles", _format_inline_truncated(mgmt_items)),
-                ("Mod Roles", _format_truncated(mod_items)),
-                ("Binded Roles", _format_truncated(binded_items)),
-                ("VC Mods", _format_inline_truncated(vc_mod_items)),
-                ("Chat Mods", _format_inline_truncated(chat_mod_items)),
-                ("Jail Role", jail_display),
                 (
-                    "Channels",
+                    "Configured Channels",
                     (
-                        f"**Jail:** {_fmt_ch(settings.jail_channel_id)}\n"
-                        f"**Punishments:** {_fmt_ch(settings.punishment_log_channel_id)}\n"
+                        f"**Jail:** {_fmt_ch(settings.jail_channel_id)} • "
+                        f"**Punishments:** {_fmt_ch(settings.punishment_log_channel_id)} • "
                         f"**Mod Logs:** {_fmt_ch(settings.mod_log_channel_id)}"
                     ),
                 ),
             ],
-            footer="Dhwani • Configuration",
         )
 
     # ------------------------------------------------------------------
@@ -218,7 +193,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Permission Denied",
                 "Only the **Server Owner** or **Server Administrators** can add or remove Bot Admins.",
-                footer="Dhwani • Configuration",
             )
             return
         if user.bot:
@@ -226,7 +200,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Invalid User",
                 "Bots cannot be added as Bot Admins.",
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -236,14 +209,12 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Bot Admin Added",
                 f"{user.mention} is now a **Bot Admin** in **{ctx.guild.name}**.",
-                footer="Dhwani • Configuration",
             )
         else:
             await send_neutral(
                 ctx,
                 "Bot Admin Removed",
                 f"Removed **Bot Admin** access from {user.mention}.",
-                footer="Dhwani • Configuration",
             )
 
     # ------------------------------------------------------------------
@@ -267,7 +238,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "This role can't be added.",
                 safety_reason or "This role can't be added.",
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -276,7 +246,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Role Tier Conflict",
                 f"{role.mention} is already registered as a **Mod** role.",
-                footer="Dhwani • Configuration",
             )
             return
         if await self.bot.db.get_binded_role_by_id(ctx.guild.id, role.id):
@@ -284,7 +253,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Role Tier Conflict",
                 f"{role.mention} is already registered as a **Binded** role.",
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -298,7 +266,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Role Hierarchy Conflict",
                 pos_reason or "Management role position is too low.",
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -308,14 +275,12 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Management Role Added",
                 f"{role.mention} is now a **Management** role in **{ctx.guild.name}**.",
-                footer="Dhwani • Configuration",
             )
         else:
             await send_neutral(
                 ctx,
                 "Already Configured",
                 f"{role.mention} is already a **Management** role.",
-                footer="Dhwani • Configuration",
             )
 
     @config_group.command(
@@ -335,14 +300,12 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Management Role Removed",
                 f"Removed {role.mention} from **Management** roles.",
-                footer="Dhwani • Configuration",
             )
         else:
             await send_error(
                 ctx,
                 "Not Found",
                 f"{role.mention} is not configured as a **Management** role.",
-                footer="Dhwani • Configuration",
             )
 
     @config_group.command(
@@ -366,7 +329,6 @@ class ConfigCog(commands.Cog, name="Config"):
             _format_truncated([f"• {x}" for x in items])
             if items
             else "No Management roles configured.",
-            footer="Dhwani • Configuration",
         )
 
     # ------------------------------------------------------------------
@@ -393,7 +355,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "This role can't be added.",
                 safety_reason or "This role can't be added.",
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -402,7 +363,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Role Tier Conflict",
                 f"{role.mention} is already a **Management** role.",
-                footer="Dhwani • Configuration",
             )
             return
         if await self.bot.db.get_binded_role_by_id(ctx.guild.id, role.id):
@@ -410,7 +370,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Role Tier Conflict",
                 f"{role.mention} is already registered as a **Binded** role.",
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -430,7 +389,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Role Hierarchy Conflict",
                 pos_reason or "Mod role position violates server hierarchy.",
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -440,7 +398,6 @@ class ConfigCog(commands.Cog, name="Config"):
             ctx,
             f"Mod Role {verb}",
             f"{verb} {role.mention} as a **Mod** role with bind name `{clean_name}`.",
-            footer="Dhwani • Configuration",
         )
 
     @config_group.command(
@@ -460,14 +417,12 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Mod Role Deleted",
                 f"Removed {role.mention} from **Mod** roles and cleared its binded role permissions.",
-                footer="Dhwani • Configuration",
             )
         else:
             await send_error(
                 ctx,
                 "Not Found",
                 f"{role.mention} is not registered as a **Mod** role.",
-                footer="Dhwani • Configuration",
             )
 
     @config_group.command(
@@ -494,7 +449,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 f"Mod Roles — {guild.name}",
                 _format_truncated(items) if items else "No Mod roles configured.",
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -504,7 +458,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Not a Mod Role",
                 f"{role.mention} is not registered as a **Mod** role.",
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -519,7 +472,6 @@ class ConfigCog(commands.Cog, name="Config"):
             _format_truncated(items)
             if items
             else f"{role.mention} has no binded roles mapped yet. Use `config mod-add`.",
-            footer="Dhwani • Configuration",
         )
 
     @config_group.command(
@@ -545,7 +497,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Not a Mod Role",
                 f"{role.mention} is not a configured **Mod** role. Register it with `config mod @role <name>` first.",
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -555,7 +506,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Missing Names",
                 "Provide one or more comma-separated bind names (e.g. `media, gif`).",
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -589,21 +539,18 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Mod Permissions Updated",
                 "\n".join(lines),
-                footer="Dhwani • Configuration",
             )
         elif already:
             await send_neutral(
                 ctx,
                 "No New Mappings",
                 "\n".join(lines),
-                footer="Dhwani • Configuration",
             )
         else:
             await send_error(
                 ctx,
                 "No Valid Bind Names",
                 "\n".join(lines),
-                footer="Dhwani • Configuration",
             )
 
     @config_group.command(
@@ -629,7 +576,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Not a Mod Role",
                 f"{role.mention} is not a configured **Mod** role.",
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -639,7 +585,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Missing Names",
                 "Provide one or more comma-separated bind names.",
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -673,14 +618,12 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Mod Permissions Updated",
                 "\n".join(lines),
-                footer="Dhwani • Configuration",
             )
         else:
             await send_error(
                 ctx,
                 "Nothing Unmapped",
                 "\n".join(lines),
-                footer="Dhwani • Configuration",
             )
 
     # ------------------------------------------------------------------
@@ -711,14 +654,12 @@ class ConfigCog(commands.Cog, name="Config"):
                     ctx,
                     "Role Unbound",
                     f"Removed {role.mention} from binded roles.",
-                    footer="Dhwani • Configuration",
                 )
             else:
                 await send_error(
                     ctx,
                     "Not Bound",
                     f"{role.mention} is not currently bound. Pass a `bind_name` to bind it.",
-                    footer="Dhwani • Configuration",
                 )
             return
 
@@ -728,7 +669,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "This role can't be added.",
                 safety_reason or "This role can't be added.",
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -737,7 +677,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Role Tier Conflict",
                 f"{role.mention} is already registered as a **Management** role.",
-                footer="Dhwani • Configuration",
             )
             return
         if await self.bot.db.get_mod_role_by_id(ctx.guild.id, role.id):
@@ -745,7 +684,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Role Tier Conflict",
                 f"{role.mention} is already registered as a **Mod** role.",
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -765,7 +703,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Role Hierarchy Conflict",
                 pos_reason or "Binded role must be positioned below Mod and Management roles.",
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -777,7 +714,6 @@ class ConfigCog(commands.Cog, name="Config"):
             ctx,
             f"Role {verb}",
             f"{verb} `{clean_name}` -> {role.mention}.",
-            footer="Dhwani • Configuration",
         )
 
     @config_group.command(
@@ -797,7 +733,6 @@ class ConfigCog(commands.Cog, name="Config"):
             ctx,
             f"Binded Roles — {ctx.guild.name}",
             _format_truncated(items) if items else "No binded roles configured yet.",
-            footer="Dhwani • Configuration",
         )
 
     # ------------------------------------------------------------------
@@ -828,7 +763,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 _format_truncated(items)
                 if items
                 else f"No {tier_label} roles configured.",
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -837,7 +771,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "This role can't be added.",
                 "Managed or `@everyone` roles cannot be added.",
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -847,14 +780,12 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 f"{tier_label} Role Added",
                 f"{role.mention} now has **{tier_label}** access in **{ctx.guild.name}**.",
-                footer="Dhwani • Configuration",
             )
         else:
             await send_neutral(
                 ctx,
                 f"{tier_label} Role Removed",
                 f"Removed {role.mention} from **{tier_label}** roles.",
-                footer="Dhwani • Configuration",
             )
 
     @config_group.command(
@@ -923,7 +854,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 f"Jail Role — {ctx.guild.name}",
                 desc,
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -932,7 +862,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Invalid Jail Role",
                 "Managed or `@everyone` roles cannot be used as the jail role.",
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -941,7 +870,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Role Hierarchy Conflict",
                 f"{role.mention} must be positioned strictly **below** Dhwani's highest role ({ctx.guild.me.top_role.mention}).",
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -950,7 +878,6 @@ class ConfigCog(commands.Cog, name="Config"):
             ctx,
             "Jail Role Updated",
             f"Set {role.mention} as the server's **Jail Role** in **{ctx.guild.name}**.",
-            footer="Dhwani • Configuration",
         )
 
     # ------------------------------------------------------------------
@@ -985,7 +912,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 f"{label} — {ctx.guild.name}",
                 desc,
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -995,7 +921,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Channel Permission Missing",
                 f"Dhwani needs **View Channel** and **Send Messages** in {channel.mention}.",
-                footer="Dhwani • Configuration",
             )
             return
 
@@ -1004,7 +929,6 @@ class ConfigCog(commands.Cog, name="Config"):
             ctx,
             f"{label} Updated",
             f"Set {channel.mention} as the server's **{label}** in **{ctx.guild.name}**.",
-            footer="Dhwani • Configuration",
         )
 
     @config_group.command(
@@ -1084,7 +1008,6 @@ class ConfigCog(commands.Cog, name="Config"):
                 ctx,
                 "Permission Denied",
                 "Only the **Server Owner** or **Server Administrators** can run `?setup`.",
-                footer="Dhwani • Master Setup",
             )
             return
 
@@ -1229,7 +1152,6 @@ class SetupView(discord.ui.View):
                 ("4 Core Roles", roles_block),
                 ("3 Core Channels", channels_block),
             ],
-            footer="Dhwani • Master Setup (120s)",
             guild_id=self.guild.id,
         )
 
@@ -1279,7 +1201,6 @@ class SetupView(discord.ui.View):
                 embed=error_embed(
                     "Bot Missing Permissions",
                     "Dhwani needs **Manage Roles** and **Manage Channels** permissions for Auto-Setup.",
-                    footer="Dhwani • Master Setup",
                     guild_id=guild.id,
                 ),
                 view=self,
@@ -1504,7 +1425,6 @@ class SetupView(discord.ui.View):
                         f"**{guild.name}** is now configured and ready to use **Dhwani**!\n\n"
                         + "\n".join(f"• {line}" for line in created_notes)
                     ),
-                    footer="Dhwani • Master Setup",
                     guild_id=guild.id,
                 ),
                 view=self,
@@ -1517,7 +1437,6 @@ class SetupView(discord.ui.View):
                 embed=error_embed(
                     "Auto-Setup Failed",
                     f"Encountered a Discord error during setup: {exc}",
-                    footer="Dhwani • Master Setup",
                     guild_id=guild.id,
                 ),
                 view=self,
@@ -1556,7 +1475,6 @@ class SetupView(discord.ui.View):
             embed=success_embed(
                 "Setup Completed",
                 f"All 4 core roles and 3 core channels are verified. **Dhwani** is now unlocked in **{guild.name}**!",
-                footer="Dhwani • Master Setup",
                 guild_id=guild.id,
             ),
             view=self,
@@ -1578,7 +1496,6 @@ class SetupView(discord.ui.View):
             embed=neutral_embed(
                 "Setup Cancelled",
                 "No setup changes were finalized. Run `?setup` again whenever you're ready.",
-                footer="Dhwani • Master Setup",
                 guild_id=self.guild.id,
             ),
             view=self,

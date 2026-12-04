@@ -68,7 +68,6 @@ class GuildBranding:
 
     guild_id: int
     accent_color: int | None = None
-    footer_text: str | None = None
     bio: str | None = None
 
 
@@ -1392,7 +1391,7 @@ class Database:
         if cached is not None:
             return cached
         async with self.conn.execute(
-            "SELECT accent_color, footer_text, bio FROM guild_branding WHERE guild_id = ? LIMIT 1",
+            "SELECT accent_color, bio FROM guild_branding WHERE guild_id = ? LIMIT 1",
             (guild_id,),
         ) as cursor:
             row = await cursor.fetchone()
@@ -1400,8 +1399,7 @@ class Database:
             GuildBranding(
                 guild_id=guild_id,
                 accent_color=int(row[0]) if row[0] is not None else None,
-                footer_text=str(row[1]) if row[1] is not None else None,
-                bio=str(row[2]) if row[2] is not None else None,
+                bio=str(row[1]) if row[1] is not None else None,
             )
             if row
             else GuildBranding(guild_id=guild_id)
@@ -1411,15 +1409,14 @@ class Database:
 
     async def preload_branding_cache(self) -> None:
         async with self.conn.execute(
-            "SELECT guild_id, accent_color, footer_text, bio FROM guild_branding"
+            "SELECT guild_id, accent_color, bio FROM guild_branding"
         ) as cursor:
             rows = await cursor.fetchall()
-        for gid, color, footer, bio in rows:
+        for gid, color, bio in rows:
             guild_id = int(gid)
             self._branding_cache[guild_id] = GuildBranding(
                 guild_id=guild_id,
                 accent_color=int(color) if color is not None else None,
-                footer_text=str(footer) if footer is not None else None,
                 bio=str(bio) if bio is not None else None,
             )
 
@@ -1428,34 +1425,29 @@ class Database:
         guild_id: int,
         *,
         accent_color: int | None | object = ...,
-        footer_text: str | None | object = ...,
         bio: str | None | object = ...,
     ) -> GuildBranding:
         current = await self.get_branding(guild_id)
         new_color = (
             current.accent_color if accent_color is ... else accent_color  # type: ignore[assignment]
         )
-        new_footer = (
-            current.footer_text if footer_text is ... else footer_text  # type: ignore[assignment]
-        )
         new_bio = current.bio if bio is ... else bio  # type: ignore[assignment]
 
         await self.conn.execute(
             """
             INSERT INTO guild_branding (guild_id, accent_color, footer_text, bio)
-            VALUES (?, ?, ?, ?)
+            VALUES (?, ?, NULL, ?)
             ON CONFLICT(guild_id) DO UPDATE SET
                 accent_color = excluded.accent_color,
-                footer_text = excluded.footer_text,
+                footer_text = NULL,
                 bio = excluded.bio
             """,
-            (guild_id, new_color, new_footer, new_bio),
+            (guild_id, new_color, new_bio),
         )
         await self.conn.commit()
         updated = GuildBranding(
             guild_id=guild_id,
             accent_color=new_color,  # type: ignore[arg-type]
-            footer_text=new_footer,  # type: ignore[arg-type]
             bio=new_bio,  # type: ignore[arg-type]
         )
         self._branding_cache[guild_id] = updated

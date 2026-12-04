@@ -374,7 +374,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Permission Denied",
                 "Only the **Server Owner**, **Server Administrators**, **Management Roles**, or **Chat Mod Roles** can use this command.",
-                footer="Dhwani • Chat Moderation",
             )
             return False
         return True
@@ -390,7 +389,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Permission Denied",
                 "Only the **Server Owner**, **Server Administrators**, or **Management Roles** can use this command.",
-                footer="Dhwani • Chat Moderation",
             )
             return False
         return True
@@ -406,7 +404,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Permission Denied",
                 "Only the **Server Owner** or **Server Administrators** can use this command.",
-                footer="Dhwani • Chat Moderation",
             )
             return False
         return True
@@ -448,11 +445,10 @@ class ChatModCog(commands.Cog, name="ChatMod"):
         title: str,
         description: str,
         *,
-        footer: str,
         sender: Callable[..., Any] = send_error,
     ) -> bool:
         try:
-            await sender(member, title, description, footer=footer)
+            await sender(member, title, description)
             return True
         except (discord.Forbidden, discord.HTTPException):
             return False
@@ -573,7 +569,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 f"**Duration:** `{duration_label}` (expires <t:{expires_at}:R>)\n"
                 f"**Reason:** {reason}"
             ),
-            footer=f"Dhwani • Case {case_id} • {guild.name}",
             sender=send_error,
         )
         return True, None, expires_at, case_id
@@ -673,7 +668,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 f"**Case ID:** `{case_id}`\n"
                 f"**Reason:** {reason}"
             ),
-            footer=f"Dhwani • Case {case_id} • {guild.name}",
             sender=send_success,
         )
         return True, None, restored_count, case_id
@@ -754,7 +748,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Reason Required",
                 "Please provide a reason for the warning.",
-                footer="Dhwani • Chat Moderation",
             )
             return
 
@@ -764,7 +757,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Action Blocked",
                 block_reason or "Cannot target member.",
-                footer="Dhwani • Chat Moderation",
             )
             return
 
@@ -811,7 +803,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 f"**Warn / Case ID:** `#{warn_id}`\n"
                 f"**Reason:** {clean_reason}"
             ),
-            footer=f"Dhwani • Case {case_id} • {ctx.guild.name}",
             sender=send_error,
         )
 
@@ -850,7 +841,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 f"**24h Active Warnings:** `{recent_count}/{AUTO_JAIL_THRESHOLD}` • {dm_note}"
                 f"{auto_jail_note}"
             ),
-            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -875,7 +865,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Action Blocked",
                 block_reason or "Cannot target member.",
-                footer="Dhwani • Chat Moderation",
             )
             return
 
@@ -888,7 +877,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Warning Not Found",
                 f"No active warning **`#{clean_warn_id}`** was found for {member.mention}.",
-                footer="Dhwani • Chat Moderation",
             )
             return
 
@@ -923,7 +911,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             ctx,
             "Warning Removed",
             f"Deactivated warning **`#{removed.id}`** for {member.mention}.\n**Case ID:** `{case_id}`\n**Original Reason:** {removed.reason}",
-            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -946,7 +933,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 f"Active Warnings — {member.display_name}",
                 f"{member.mention} has no active warnings in **{ctx.guild.name}**.",
-                footer="Dhwani • Warnings",
             )
             return
 
@@ -1006,7 +992,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Action Blocked",
                 block_reason or "Cannot target member.",
-                footer="Dhwani • Chat Moderation",
             )
             return
         if not ctx.guild.me.guild_permissions.moderate_members:
@@ -1014,7 +999,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Bot Missing Permission",
                 "Dhwani needs **Moderate Members** (Timeout) permission.",
-                footer="Dhwani • Chat Moderation",
             )
             return
         if member.top_role >= ctx.guild.me.top_role:
@@ -1022,7 +1006,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Role Hierarchy Error",
                 f"Dhwani's highest role must be strictly above {member.mention}'s highest role.",
-                footer="Dhwani • Chat Moderation",
             )
             return
 
@@ -1039,7 +1022,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Duration Too Short",
                 "Minimum mute duration is **1 minute** (`1m`).",
-                footer="Dhwani • Chat Moderation",
             )
             return
         if secs > MAX_TIMEOUT_SECONDS:
@@ -1047,7 +1029,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Duration Too Long",
                 "Discord timeouts cannot exceed **28 days** (`28d`).",
-                footer="Dhwani • Chat Moderation",
             )
             return
 
@@ -1061,7 +1042,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Mute Failed",
                 f"Could not timeout {member.mention}: {exc}",
-                footer="Dhwani • Chat Moderation",
             )
             return
 
@@ -1097,7 +1077,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             ctx,
             "Member Muted",
             f"Timed out {member.mention} for `{duration_label}`.\n**Case ID:** `{case_id}`\n**Expires:** {format_expiry(expires_at)}\n**Reason:** {clean_reason}",
-            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -1123,7 +1102,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Action Blocked",
                 block_reason or "Cannot target member.",
-                footer="Dhwani • Chat Moderation",
             )
             return
         if not ctx.guild.me.guild_permissions.moderate_members:
@@ -1131,7 +1109,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Bot Missing Permission",
                 "Dhwani needs **Moderate Members** permission.",
-                footer="Dhwani • Chat Moderation",
             )
             return
         if not member.is_timed_out():
@@ -1139,7 +1116,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Not Muted",
                 f"{member.mention} is not currently timed out.",
-                footer="Dhwani • Chat Moderation",
             )
             return
 
@@ -1151,7 +1127,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Unmute Failed",
                 f"Could not unmute {member.mention}: {exc}",
-                footer="Dhwani • Chat Moderation",
             )
             return
 
@@ -1180,7 +1155,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             ctx,
             "Member Unmuted",
             f"Removed chat timeout for {member.mention}.\n**Case ID:** `{case_id}`\n**Reason:** {clean_reason}",
-            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     # ------------------------------------------------------------------
@@ -1215,7 +1189,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Action Blocked",
                 block_reason or "Cannot target member.",
-                footer="Dhwani • Chat Moderation",
             )
             return
 
@@ -1232,7 +1205,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Duration Too Short",
                 "Minimum jail duration is **1 hour** (`1h`).",
-                footer="Dhwani • Chat Moderation",
             )
             return
 
@@ -1250,7 +1222,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Jail Failed",
                 err or "Could not jail member.",
-                footer="Dhwani • Chat Moderation",
             )
             return
 
@@ -1258,7 +1229,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             ctx,
             "Member Jailed",
             f"Jailed {member.mention} for `{duration_label}`.\n**Case ID:** `{case_id}`\n**Expires:** {format_expiry(expires_at)}\n**Reason:** {clean_reason}",
-            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -1284,7 +1254,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Action Blocked",
                 block_reason or "Cannot target member.",
-                footer="Dhwani • Chat Moderation",
             )
             return
 
@@ -1300,7 +1269,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Unjail Failed",
                 err or f"{member.mention} is not currently jailed.",
-                footer="Dhwani • Chat Moderation",
             )
             return
 
@@ -1308,7 +1276,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             ctx,
             "Member Unjailed",
             f"Unjailed {member.mention} and restored **{restored_count}** saved role(s).\n**Case ID:** `{case_id}`\n**Reason:** {clean_reason}",
-            footer=f"Dhwani • Case {case_id} • Staff: {ctx.author.display_name}",
         )
 
     # ------------------------------------------------------------------
@@ -1350,7 +1317,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Unsupported Channel",
                 "Messages can only be purged inside a server text channel.",
-                footer="Dhwani • Chat Moderation",
             )
             return
 
@@ -1369,7 +1335,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                     ctx,
                     "Missing Amount",
                     "Specify how many bot messages to delete: `?purge bots <1-50>`.",
-                    footer="Dhwani • Chat Moderation",
                 )
                 return
             bots_only = True
@@ -1392,7 +1357,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                         ctx,
                         "Invalid Purge Target",
                         "Use `?purge <1-50>`, `?purge @user <1-50>`, or `?purge bots <1-50>`.",
-                        footer="Dhwani • Chat Moderation",
                     )
                     return
 
@@ -1402,7 +1366,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                         ctx,
                         "Missing Amount",
                         f"Specify how many messages from {target_member.mention} to delete (1–{MAX_PURGE_AMOUNT}).",
-                        footer="Dhwani • Chat Moderation",
                     )
                     return
                 purge_amount = amount
@@ -1413,7 +1376,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Invalid Purge Amount",
                 f"You can purge between **1** and **{MAX_PURGE_AMOUNT}** messages at once.",
-                footer="Dhwani • Chat Moderation",
             )
             return
 
@@ -1424,7 +1386,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Bot Missing Permission",
                 "Dhwani needs **Manage Messages** and **Read Message History** permissions here.",
-                footer="Dhwani • Chat Moderation",
             )
             return
 
@@ -1487,7 +1448,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Purge Failed",
                 f"Could not delete messages: {exc}",
-                footer="Dhwani • Chat Moderation",
             )
             return
 
@@ -1503,7 +1463,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             ctx,
             "Channel Purged",
             f"Deleted **{len(deleted)}** {scope_label}.",
-            footer=f"Dhwani • Staff: {ctx.author.display_name}",
         )
         if confirm_msg is not None:
             try:
@@ -1536,7 +1495,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 f"Chat History — {member.display_name}",
                 f"{member.mention} has no recorded chat punishments in **{ctx.guild.name}**.",
-                footer="Dhwani • Chat History",
             )
             return
 
@@ -1584,7 +1542,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 f"Cases — {member.display_name}",
                 f"No moderation cases found involving {member.mention} in **{ctx.guild.name}**.",
-                footer="Dhwani • Unified Cases",
             )
             return
 
@@ -1621,7 +1578,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Text Channel Only",
                 "`?lock` can only be used inside a standard text channel.",
-                footer="Dhwani • Channel Control",
             )
             return
 
@@ -1630,7 +1586,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Bot Missing Permission",
                 "Dhwani needs **Manage Channels** permission to lock channels.",
-                footer="Dhwani • Channel Control",
             )
             return
 
@@ -1647,7 +1602,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Lock Failed",
                 f"Could not lock {channel.mention}: {exc}",
-                footer="Dhwani • Channel Control",
             )
             return
 
@@ -1664,7 +1618,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             ctx,
             "Channel Locked",
             f"Locked {channel.mention} — `@everyone` can no longer send messages here.",
-            footer=f"Dhwani • Admin: {ctx.author.display_name}",
         )
 
     @commands.hybrid_command(
@@ -1682,7 +1635,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Text Channel Only",
                 "`?unlock` can only be used inside a standard text channel.",
-                footer="Dhwani • Channel Control",
             )
             return
 
@@ -1691,7 +1643,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Bot Missing Permission",
                 "Dhwani needs **Manage Channels** permission to unlock channels.",
-                footer="Dhwani • Channel Control",
             )
             return
 
@@ -1708,7 +1659,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 ctx,
                 "Unlock Failed",
                 f"Could not unlock {channel.mention}: {exc}",
-                footer="Dhwani • Channel Control",
             )
             return
 
@@ -1725,7 +1675,6 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             ctx,
             "Channel Unlocked",
             f"Unlocked {channel.mention} — `@everyone` message permissions restored to default.",
-            footer=f"Dhwani • Admin: {ctx.author.display_name}",
         )
 
 
