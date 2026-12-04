@@ -366,7 +366,7 @@ class VcCog(commands.Cog, name="VC"):
             await send_error(
                 ctx,
                 "Permission Denied",
-                "Only the **Server Owner**, **Server Administrators**, **Management Roles**, or **VC Mod Roles** can use this command.",
+                "You are not allowed to use this command.",
             )
             return False
         return True
@@ -383,7 +383,7 @@ class VcCog(commands.Cog, name="VC"):
             await send_error(
                 ctx,
                 "Permission Denied",
-                "Only the **Server Owner**, **Server Administrators**, or **Management Roles** can use this command.",
+                "You are not allowed to use this command.",
             )
             return False
         return True
@@ -398,7 +398,7 @@ class VcCog(commands.Cog, name="VC"):
             await send_error(
                 ctx,
                 "Permission Denied",
-                "Only the **Server Owner** or **Server Administrators** can use this command.",
+                "You are not allowed to use this command.",
             )
             return False
         return True
@@ -420,17 +420,14 @@ class VcCog(commands.Cog, name="VC"):
 
         if invoker.id != guild.owner_id:
             if target.guild_permissions.administrator:
-                return False, "You cannot target a **Server Administrator**."
+                return False, "You are not allowed to target this member."
             mgmt_ids = set(await self.bot.db.get_management_roles(guild.id))
             if (
                 {r.id for r in target.roles} & mgmt_ids
             ) and not await is_owner_or_server_admin(self.bot, guild, invoker):
-                return False, "You cannot target a **Management Role** holder."
+                return False, "You are not allowed to target this member."
             if target.top_role >= invoker.top_role:
-                return (
-                    False,
-                    "Your highest role must be strictly higher than the target's highest role.",
-                )
+                return False, "You are not allowed to target this member."
 
         return True, None
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import random
@@ -12,14 +13,13 @@ import sys
 from collections import deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import quote
 
+import aiohttp
 import discord
-import spotipy
 import yt_dlp
 from discord import app_commands
 from discord.ext import commands
-from spotipy.exceptions import SpotifyException
-from spotipy.oauth2 import SpotifyClientCredentials
 
 from utils.embeds import (
     COLOR_INFO,
@@ -51,35 +51,46 @@ INACTIVITY_TIMEOUT_SECONDS = _positive_env_int("MUSIC_INACTIVITY_TIMEOUT", 300)
 MAX_QUEUE_SIZE = _positive_env_int("MUSIC_MAX_QUEUE_SIZE", 100)
 
 SPOTIFY_URL_RE = re.compile(
-    r"(?:https?://open\.spotify\.com/(?:intl-[a-z]{2}/)?(track|playlist|album)/([A-Za-z0-9]+)|spotify:(track|playlist|album):([A-Za-z0-9]+))"
+    r"(?:https?://open\.spotify\.com/(?:intl-[a-z-]+/)?(track|playlist|album)/([A-Za-z0-9]+)|spotify:(track|playlist|album):([A-Za-z0-9]+))",
+    re.IGNORECASE,
+)
+SPOTIFY_SHORT_URL_RE = re.compile(
+    r"https?://(?:spotify\.link|spoti\.fi)/[A-Za-z0-9]+",
+    re.IGNORECASE,
+)
+NEXT_DATA_RE = re.compile(
+    r'<script\b[^>]*\bid=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
+    re.IGNORECASE | re.DOTALL,
+)
+SPOTIFY_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 URL_RE = re.compile(r"^https?://", re.IGNORECASE)
 
-FFMPEG_BEFORE_OPTIONS = (
-    "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin"
-)
+FFMPEG_BEFORE_OPTIONS = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
 FFMPEG_OPTIONS = "-vn"
 
-YTDL_SEARCH_OPTS: dict[str, Any] = {
-    "format": "bestaudio/best",
+YDL_OPTIONS: dict[str, Any] = {
+    "format": "bestaudio*/bestaudio/best",
     "noplaylist": True,
+    "ignoreerrors": False,
     "quiet": True,
     "no_warnings": True,
     "default_search": "ytsearch",
     "source_address": "0.0.0.0",
     "extract_flat": False,
     "nocheckcertificate": True,
-    "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
 }
 
-YTDL_PLAYLIST_FLAT_OPTS: dict[str, Any] = {
+YDL_PLAYLIST_FLAT_OPTIONS: dict[str, Any] = {
     "quiet": True,
     "no_warnings": True,
+    "ignoreerrors": False,
     "extract_flat": "in_playlist",
     "skip_download": True,
     "playlistend": MAX_QUEUE_SIZE,
     "nocheckcertificate": True,
-    "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
 }
 
 
@@ -171,8 +182,14 @@ class MusicCog(commands.Cog, name="Music"):
     def __init__(self, bot: DhwaniBot) -> None:
         self.bot = bot
         self.states: dict[int, GuildMusicState] = {}
-        self._spotify_client: spotipy.Spotify | None = None
 
+        self._check_ffmpeg_startup()
+
+    async def cog_load(self) -> None:
+        self._check_ffmpeg_startup()
+
+    @staticmethod
+    def _check_ffmpeg_startup() -> str | None:
         ffmpeg_path = shutil.which("ffmpeg")
         logger.info("Dhwani MusicCog initialized — ffmpeg path: %s", ffmpeg_path)
         print(f"[Dhwani Music] ffmpeg path: {ffmpeg_path}", flush=True)
@@ -180,6 +197,7 @@ class MusicCog(commands.Cog, name="Music"):
             logger.error(
                 "FFmpeg executable was not found in PATH. Voice audio playback will fail until FFmpeg is installed."
             )
+        return ffmpeg_path
 
     def _get_state(self, guild_id: int) -> GuildMusicState:
         state = self.states.get(guild_id)
@@ -187,27 +205,6 @@ class MusicCog(commands.Cog, name="Music"):
             state = GuildMusicState()
             self.states[guild_id] = state
         return state
-
-    def _get_spotify(self) -> spotipy.Spotify:
-        if self._spotify_client is not None:
-            return self._spotify_client
-
-        client_id = os.getenv("SPOTIPY_CLIENT_ID", "").strip()
-        client_secret = os.getenv("SPOTIPY_CLIENT_SECRET", "").strip()
-        if not client_id or not client_secret:
-            raise MusicError(
-                "Spotify credentials (`SPOTIPY_CLIENT_ID` and `SPOTIPY_CLIENT_SECRET`) are not configured in `.env`."
-            )
-
-        auth_manager = SpotifyClientCredentials(
-            client_id=client_id,
-            client_secret=client_secret,
-        )
-        self._spotify_client = spotipy.Spotify(
-            auth_manager=auth_manager,
-            requests_timeout=10,
-        )
-        return self._spotify_client
 
     def _cancel_inactivity_timer(self, state: GuildMusicState) -> None:
         if state.inactivity_task and not state.inactivity_task.done():
@@ -291,21 +288,38 @@ class MusicCog(commands.Cog, name="Music"):
     async def _extract_yt_info(
         self, target: str, *, flat_playlist: bool = False
     ) -> dict[str, Any]:
-        opts = YTDL_PLAYLIST_FLAT_OPTS if flat_playlist else YTDL_SEARCH_OPTS
+        opts = YDL_PLAYLIST_FLAT_OPTIONS if flat_playlist else YDL_OPTIONS
 
-        def _run() -> dict[str, Any]:
-            with yt_dlp.YoutubeDL(opts) as ydl:
+        def _run(ydl_opts: dict[str, Any]) -> dict[str, Any]:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(target, download=False)
                 if not info:
                     raise MusicError("No results found on YouTube.")
                 return info
 
         try:
-            return await asyncio.wait_for(asyncio.to_thread(_run), timeout=25.0)
+            return await asyncio.wait_for(asyncio.to_thread(_run, opts), timeout=25.0)
         except asyncio.TimeoutError as exc:
             logger.exception("YouTube lookup timed out for target: %s", target)
             raise MusicError("YouTube lookup timed out. Please try again.") from exc
         except yt_dlp.utils.DownloadError as exc:
+            if not flat_playlist and "requested format is not available" in str(exc).lower():
+                logger.warning(
+                    "yt-dlp requested format unavailable for %s; retrying with format='best'.",
+                    target,
+                )
+                fallback_opts = {**YDL_OPTIONS, "format": "best"}
+                try:
+                    return await asyncio.wait_for(
+                        asyncio.to_thread(_run, fallback_opts), timeout=25.0
+                    )
+                except asyncio.TimeoutError as timeout_exc:
+                    logger.exception("YouTube fallback lookup timed out for target: %s", target)
+                    raise MusicError("YouTube lookup timed out. Please try again.") from timeout_exc
+                except yt_dlp.utils.DownloadError as retry_exc:
+                    logger.exception("yt-dlp fallback DownloadError for target: %s", target)
+                    raise MusicError(f"Could not extract audio from YouTube: {retry_exc}") from retry_exc
+
             logger.exception("yt-dlp DownloadError for target: %s", target)
             raise MusicError(f"Could not extract audio from YouTube: {exc}") from exc
 
@@ -322,19 +336,55 @@ class MusicCog(commands.Cog, name="Music"):
                 return str(ua)
         return None
 
+    @staticmethod
+    def _is_direct_media_url(url: str | None, webpage_url: str | None = None) -> bool:
+        if not url or not isinstance(url, str):
+            return False
+        clean = url.strip()
+        if not clean.startswith(("http://", "https://")):
+            return False
+        if webpage_url and clean.rstrip("/") == webpage_url.strip().rstrip("/"):
+            return False
+        lower = clean.lower()
+        if "youtube.com/watch" in lower or "youtu.be/" in lower:
+            return False
+        return True
+
     @classmethod
     def _pick_audio_stream_url(
         cls, info: dict[str, Any]
     ) -> tuple[str | None, str | None]:
+        webpage_url = info.get("webpage_url")
+        formats = info.get("formats") or []
+
+        # 1. Prefer direct HTTPS/HTTP audio-only formats (avoiding HLS/m3u8 when direct exists).
+        direct_audio_only = [
+            fmt
+            for fmt in formats
+            if cls._is_direct_media_url(fmt.get("url"), webpage_url)
+            and fmt.get("acodec") not in (None, "none")
+            and fmt.get("vcodec") in (None, "none")
+            and "m3u8" not in str(fmt.get("protocol") or "").lower()
+        ]
+        if direct_audio_only:
+            best = max(direct_audio_only, key=lambda f: float(f.get("abr") or 0))
+            return str(best["url"]), cls._extract_user_agent(info, best)
+
+        # 2. Check requested_formats / top-level direct URL returned by yt-dlp.
+        req_formats = info.get("requested_formats") or []
+        for fmt in req_formats:
+            if cls._is_direct_media_url(fmt.get("url"), webpage_url) and fmt.get("acodec") not in (None, "none"):
+                return str(fmt["url"]), cls._extract_user_agent(info, fmt)
+
         direct = info.get("url")
-        if direct and info.get("acodec") != "none":
+        if cls._is_direct_media_url(direct, webpage_url) and info.get("acodec") != "none":
             return str(direct), cls._extract_user_agent(info)
 
-        formats = info.get("formats") or []
+        # 3. Any audio-only format (including m3u8 if that's all yt-dlp returned).
         audio_only = [
             fmt
             for fmt in formats
-            if fmt.get("url")
+            if cls._is_direct_media_url(fmt.get("url"), webpage_url)
             and fmt.get("acodec") not in (None, "none")
             and fmt.get("vcodec") in (None, "none")
         ]
@@ -342,16 +392,20 @@ class MusicCog(commands.Cog, name="Music"):
             best = max(audio_only, key=lambda f: float(f.get("abr") or 0))
             return str(best["url"]), cls._extract_user_agent(info, best)
 
+        # 4. Muxed video+audio fallback (options='-vn' strips video cleanly).
         any_audio = [
             fmt
             for fmt in formats
-            if fmt.get("url") and fmt.get("acodec") not in (None, "none")
+            if cls._is_direct_media_url(fmt.get("url"), webpage_url)
+            and fmt.get("acodec") not in (None, "none")
         ]
         if any_audio:
             chosen = any_audio[-1]
             return str(chosen["url"]), cls._extract_user_agent(info, chosen)
 
-        return (str(direct), cls._extract_user_agent(info)) if direct else (None, None)
+        if cls._is_direct_media_url(direct, webpage_url):
+            return str(direct), cls._extract_user_agent(info)
+        return None, None
 
     async def _resolve_stream_url(
         self, track: Track
@@ -382,112 +436,196 @@ class MusicCog(commands.Cog, name="Music"):
         )
         return stream_url, user_agent, resolved
 
-    async def _resolve_spotify_tracks(
-        self, kind: str, item_id: str, requester: discord.abc.User
-    ) -> list[Track]:
-        sp = self._get_spotify()
-        max_items = MAX_QUEUE_SIZE
-
-        def _fetch() -> list[Track]:
-            tracks: list[Track] = []
-            if kind == "track":
-                item = sp.track(item_id)
-                tracks.append(self._spotify_item_to_track(item, requester))
-            elif kind == "album":
-                album = sp.album(item_id)
-                cover = (album.get("images") or [{}])[0].get("url")
-                results = sp.album_tracks(item_id, limit=min(50, max_items))
-                while results:
-                    for item in results.get("items") or []:
-                        if len(tracks) >= max_items:
-                            break
-                        tracks.append(
-                            self._spotify_item_to_track(item, requester, cover_url=cover)
-                        )
-                    if len(tracks) >= max_items or not results.get("next"):
-                        break
-                    results = sp.next(results)
-            elif kind == "playlist":
-                results = sp.playlist_items(
-                    item_id,
-                    limit=min(100, max_items),
-                    additional_types=("track",),
-                )
-                while results:
-                    for entry in results.get("items") or []:
-                        if len(tracks) >= max_items:
-                            break
-                        item = entry.get("track")
-                        if item and item.get("name"):
-                            tracks.append(self._spotify_item_to_track(item, requester))
-                    if len(tracks) >= max_items or not results.get("next"):
-                        break
-                    results = sp.next(results)
-            return tracks
-
-        try:
-            tracks = await asyncio.wait_for(asyncio.to_thread(_fetch), timeout=20.0)
-        except asyncio.TimeoutError as exc:
-            logger.exception("Spotify API request timed out.")
-            raise MusicError("Spotify API request timed out.") from exc
-        except SpotifyException as exc:
-            logger.exception("Spotify API error.")
-            raise MusicError(f"Spotify API error: {exc.msg}") from exc
-
-        if not tracks:
-            raise MusicError("No playable tracks were found in that Spotify link.")
-        return tracks
-
-    async def _search_spotify_track(
-        self, query: str, requester: discord.abc.User
-    ) -> list[Track]:
-        """Search Spotify for a track by text query and return metadata for YouTube playback."""
-        sp = self._get_spotify()
-
-        def _search() -> list[Track]:
-            res = sp.search(q=query, type="track", limit=1)
-            items = ((res or {}).get("tracks") or {}).get("items") or []
-            if not items:
-                return []
-            return [self._spotify_item_to_track(items[0], requester)]
-
-        try:
-            tracks = await asyncio.wait_for(asyncio.to_thread(_search), timeout=15.0)
-        except asyncio.TimeoutError as exc:
-            logger.exception("Spotify search timed out.")
-            raise MusicError("Spotify search timed out.") from exc
-        except SpotifyException as exc:
-            logger.exception("Spotify search error.")
-            raise MusicError(f"Spotify API error: {exc.msg}") from exc
-
-        if not tracks:
-            raise MusicError(f"No Spotify tracks matched **{query}**.")
-        return tracks
-
     @staticmethod
-    def _spotify_item_to_track(
-        item: dict[str, Any],
+    def _parse_spotify_next_data(
+        html: str, kind: str
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Extract track dicts {title, artist, duration, query} from Spotify embed __NEXT_DATA__."""
+        match = NEXT_DATA_RE.search(html)
+        if not match:
+            return [], None
+
+        try:
+            payload = json.loads(match.group(1))
+        except (ValueError, TypeError):
+            return [], None
+
+        entity = (
+            payload.get("props", {})
+            .get("pageProps", {})
+            .get("state", {})
+            .get("data", {})
+            .get("entity", {})
+        )
+        if not isinstance(entity, dict) or not entity:
+            return [], None
+
+        cover_sources = (
+            (entity.get("coverArt") or {}).get("sources")
+            or (entity.get("visualIdentity") or {}).get("image")
+            or entity.get("images")
+            or []
+        )
+        cover_url = (
+            str(cover_sources[0].get("url"))
+            if cover_sources and isinstance(cover_sources[0], dict) and cover_sources[0].get("url")
+            else None
+        )
+
+        kind_lower = kind.lower()
+        items: list[dict[str, Any]] = []
+
+        if kind_lower == "track":
+            title = str(entity.get("name") or entity.get("title") or "").strip()
+            if not title:
+                return [], cover_url
+            artists_raw = entity.get("artists") or []
+            artist_names = [
+                str(a.get("name")).strip()
+                for a in artists_raw
+                if isinstance(a, dict) and a.get("name")
+            ]
+            artists = ", ".join(artist_names) or str(entity.get("subtitle") or "").strip()
+            artists = ", ".join(
+                p.strip() for p in artists.replace("\xa0", " ").split("·") if p.strip()
+            )
+            dur_ms = entity.get("duration") or entity.get("duration_ms") or 0
+            items.append(
+                {
+                    "title": title,
+                    "artist": artists or None,
+                    "duration": int(dur_ms // 1000) if isinstance(dur_ms, (int, float)) and dur_ms > 0 else None,
+                    "query": f"{title} {artists}".strip(),
+                }
+            )
+            return items, cover_url
+
+        for entry in (entity.get("trackList") or [])[:MAX_QUEUE_SIZE]:
+            if not isinstance(entry, dict):
+                continue
+            title = str(entry.get("title") or entry.get("name") or "").strip()
+            if not title:
+                continue
+            artists_raw = entry.get("artists") or []
+            artist_names = [
+                str(a.get("name")).strip()
+                for a in artists_raw
+                if isinstance(a, dict) and a.get("name")
+            ]
+            artist = ", ".join(artist_names) or str(entry.get("subtitle") or "").strip()
+            artist = ", ".join(
+                p.strip() for p in artist.replace("\xa0", " ").split("·") if p.strip()
+            )
+            dur_ms = entry.get("duration") or entry.get("duration_ms") or 0
+            items.append(
+                {
+                    "title": title,
+                    "artist": artist or None,
+                    "duration": int(dur_ms // 1000) if isinstance(dur_ms, (int, float)) and dur_ms > 0 else None,
+                    "query": f"{title} {artist}".strip(),
+                }
+            )
+        return items, cover_url
+
+    async def _follow_spotify_short_link(
+        self, session: aiohttp.ClientSession, short_url: str
+    ) -> tuple[str, str]:
+        headers = {"User-Agent": SPOTIFY_USER_AGENT}
+        async with session.get(short_url, headers=headers, allow_redirects=True) as resp:
+            final_url = str(resp.url)
+        match = SPOTIFY_URL_RE.search(final_url)
+        if not match:
+            raise MusicError("Could not resolve that Spotify short link to a track, album, or playlist.")
+        kind = (match.group(1) or match.group(3)).lower()
+        item_id = match.group(2) or match.group(4)
+        return kind, item_id
+
+    async def _fetch_spotify_oembed(
+        self, session: aiohttp.ClientSession, kind: str, item_id: str
+    ) -> tuple[str | None, str | None]:
+        canonical = f"https://open.spotify.com/{kind.lower()}/{item_id}"
+        oembed_url = f"https://open.spotify.com/oembed?url={quote(canonical, safe='')}"
+        headers = {"User-Agent": SPOTIFY_USER_AGENT}
+        async with session.get(oembed_url, headers=headers) as resp:
+            if resp.status != 200:
+                return None, None
+            data = await resp.json(content_type=None)
+        if not isinstance(data, dict):
+            return None, None
+        title = str(data.get("title") or "").strip() or None
+        thumb = str(data.get("thumbnail_url") or "").strip() or None
+        return title, thumb
+
+    async def _resolve_spotify_tracks(
+        self,
+        kind: str | None,
+        item_id: str | None,
         requester: discord.abc.User,
-        cover_url: str | None = None,
-    ) -> Track:
-        title = item.get("name") or "Unknown Track"
-        artists = ", ".join(
-            a.get("name", "") for a in (item.get("artists") or []) if a.get("name")
-        )
-        duration_ms = item.get("duration_ms") or 0
-        images = (item.get("album") or {}).get("images") or []
-        thumb = cover_url or (images[0].get("url") if images else None)
-        query = f"{title} {artists}".strip()
-        return Track(
-            title=title,
-            artist=artists or None,
-            search_query=query,
-            requester_id=requester.id,
-            requester_name=requester.display_name,
-            source="Spotify",
-            duration=int(duration_ms // 1000) if duration_ms else None,
-            thumbnail=thumb,
-        )
+        *,
+        short_url: str | None = None,
+    ) -> list[Track]:
+        timeout = aiohttp.ClientTimeout(total=15)
+        headers = {
+            "User-Agent": SPOTIFY_USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+        }
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                if short_url and (not kind or not item_id):
+                    kind, item_id = await self._follow_spotify_short_link(session, short_url)
+                assert kind is not None and item_id is not None
+                kind_lower = kind.lower()
+
+                embed_url = f"https://open.spotify.com/embed/{kind_lower}/{item_id}"
+                parsed_items: list[dict[str, Any]] = []
+                cover_url: str | None = None
+
+                async with session.get(embed_url, headers=headers) as resp:
+                    if resp.status == 200:
+                        html = await resp.text()
+                        parsed_items, cover_url = self._parse_spotify_next_data(
+                            html, kind_lower
+                        )
+
+                if not parsed_items and kind_lower == "track":
+                    oembed_title, oembed_thumb = await self._fetch_spotify_oembed(
+                        session, kind_lower, item_id
+                    )
+                    if oembed_title:
+                        parsed_items = [
+                            {
+                                "title": oembed_title,
+                                "artist": None,
+                                "duration": None,
+                                "query": oembed_title,
+                            }
+                        ]
+                        cover_url = cover_url or oembed_thumb
+        except MusicError:
+            raise
+        except asyncio.TimeoutError as exc:
+            logger.exception("Spotify embed lookup timed out.")
+            raise MusicError("Spotify lookup timed out. Please try again.") from exc
+        except Exception as exc:
+            logger.exception("Spotify embed lookup failed.")
+            raise MusicError(f"Could not read Spotify link: {exc}") from exc
+
+        if not parsed_items:
+            raise MusicError("No playable tracks were found in that Spotify link.")
+
+        return [
+            Track(
+                title=item["title"],
+                artist=item["artist"],
+                search_query=item["query"],
+                requester_id=requester.id,
+                requester_name=requester.display_name,
+                source="Spotify",
+                duration=item["duration"],
+                thumbnail=cover_url,
+            )
+            for item in parsed_items[:MAX_QUEUE_SIZE]
+        ]
 
     async def _resolve_youtube_tracks(
         self, query_or_url: str, requester: discord.abc.User
@@ -599,155 +737,208 @@ class MusicCog(commands.Cog, name="Music"):
             )
             return None
 
+    async def _notify_text_channel_error(
+        self, guild: discord.Guild, state: GuildMusicState, title: str, message: str
+    ) -> None:
+        if not state.text_channel_id:
+            return
+        channel = guild.get_channel(state.text_channel_id)
+        if isinstance(channel, discord.abc.Messageable):
+            try:
+                await send_error(channel, title, message)
+            except discord.HTTPException:
+                pass
+
     async def _play_next(self, guild_id: int) -> None:
         guild = self.bot.get_guild(guild_id)
         if guild is None:
             return
-        vc = guild.voice_client
-        if not isinstance(vc, discord.VoiceClient) or not vc.is_connected():
-            return
-
-        if shutil.which("ffmpeg") is None:
-            state = self._get_state(guild_id)
-            channel = (
-                guild.get_channel(state.text_channel_id)
-                if state.text_channel_id
-                else None
-            )
-            if isinstance(channel, discord.abc.Messageable):
-                try:
-                    await send_error(
-                        channel,
-                        "FFmpeg Not Installed",
-                        "FFmpeg was not found on the host system, so audio cannot play.",
-                    )
-                except discord.HTTPException:
-                    pass
-            return
 
         state = self._get_state(guild_id)
-        async with state.lock:
-            if state.stopping or vc.is_playing() or vc.is_paused():
-                return
+        if shutil.which("ffmpeg") is None:
+            logger.error(
+                "Cannot play audio in guild %s: ffmpeg executable not found in PATH.",
+                guild_id,
+            )
+            state.current = None
+            await self._notify_text_channel_error(
+                guild,
+                state,
+                "FFmpeg Not Installed",
+                "FFmpeg was not found on the host system, so audio cannot play.",
+            )
+            return
 
-            while state.queue:
-                next_track = state.queue.popleft()
-                try:
-                    stream_url, user_agent, resolved_track = await self._resolve_stream_url(
-                        next_track
-                    )
-                except MusicError as exc:
-                    logger.warning(
-                        "Failed to resolve track '%s' in guild %s: %s",
-                        next_track.title,
-                        guild_id,
-                        exc,
-                    )
-                    channel = (
-                        guild.get_channel(state.text_channel_id)
-                        if state.text_channel_id
-                        else None
-                    )
-                    if isinstance(channel, discord.abc.Messageable):
-                        try:
-                            await send_error(
-                                channel,
-                                "Skipped Unplayable Track",
-                                f"Could not play **{next_track.title}**: {exc}",
-                            )
-                        except discord.HTTPException:
-                            pass
-                    continue
-
-                before_opts = FFMPEG_BEFORE_OPTIONS
-                if user_agent:
-                    safe_ua = user_agent.replace('"', "")
-                    before_opts = f'{before_opts} -user_agent "{safe_ua}"'
-
-                try:
-                    audio_source = discord.FFmpegPCMAudio(
-                        stream_url,
-                        before_options=before_opts,
-                        options=FFMPEG_OPTIONS,
-                        stderr=sys.stderr,
-                    )
-                except Exception as exc:
-                    logger.exception("Dhwani FFmpeg initialization failed in guild %s.", guild_id)
-                    channel = (
-                        guild.get_channel(state.text_channel_id)
-                        if state.text_channel_id
-                        else None
-                    )
-                    if isinstance(channel, discord.abc.Messageable):
-                        try:
-                            await send_error(
-                                channel,
-                                "Audio Playback Error",
-                                f"FFmpeg could not start playback: {exc}",
-                            )
-                        except discord.HTTPException:
-                            pass
+        try:
+            async with state.lock:
+                vc = guild.voice_client
+                if not isinstance(vc, discord.VoiceClient) or not vc.is_connected():
                     state.current = None
-                    await self._sync_presence(None)
-                    await self._schedule_inactivity_disconnect(guild_id)
                     return
 
-                self._cancel_inactivity_timer(state)
-                state.current = resolved_track
+                if state.stopping or vc.is_playing() or vc.is_paused():
+                    return
 
-                def _after_playback(error: Exception | None) -> None:
-                    if error is not None:
-                        logger.error(
-                            "Dhwani voice playback error in guild %s: %r",
+                while state.queue:
+                    vc = guild.voice_client
+                    if not isinstance(vc, discord.VoiceClient) or not vc.is_connected():
+                        logger.warning(
+                            "VoiceClient disconnected before starting next track in guild %s.",
                             guild_id,
-                            error,
-                            exc_info=error if isinstance(error, BaseException) else False,
                         )
-                        print(
-                            f"[Dhwani Music] Playback error in guild {guild_id}: {error}",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                    fut = asyncio.run_coroutine_threadsafe(
-                        self._on_track_finished(guild_id), self.bot.loop
-                    )
-                    fut.add_done_callback(self._log_future_exception)
+                        state.current = None
+                        return
 
-                logger.info(
-                    "Dhwani starting playback in guild %s: '%s' (source=%s)",
-                    guild_id,
-                    resolved_track.title,
-                    resolved_track.source,
-                )
-                vc.play(audio_source, after=_after_playback)
-                await self._sync_presence(resolved_track)
-                if state.text_channel_id:
-                    channel = guild.get_channel(state.text_channel_id)
-                    if isinstance(channel, discord.abc.Messageable):
+                    next_track = state.queue.popleft()
+                    try:
+                        stream_url, user_agent, resolved_track = await self._resolve_stream_url(
+                            next_track
+                        )
+                    except Exception as exc:
+                        logger.exception(
+                            "Failed to resolve track '%s' in guild %s",
+                            next_track.title,
+                            guild_id,
+                        )
+                        state.current = None
+                        await self._notify_text_channel_error(
+                            guild,
+                            state,
+                            "Skipped Unplayable Track",
+                            f"Could not play **{next_track.title}**: {exc}",
+                        )
+                        continue
+
+                    before_opts = FFMPEG_BEFORE_OPTIONS
+                    if user_agent:
+                        safe_ua = user_agent.replace('"', "")
+                        before_opts = f'{before_opts} -user_agent "{safe_ua}"'
+
+                    stderr_target = sys.stderr if hasattr(sys.stderr, "fileno") else None
+                    try:
+                        audio_source = discord.FFmpegPCMAudio(
+                            stream_url,
+                            before_options=before_opts,
+                            options=FFMPEG_OPTIONS,
+                            stderr=stderr_target,
+                        )
+                    except Exception as exc:
+                        logger.exception(
+                            "Dhwani FFmpeg initialization failed for '%s' in guild %s.",
+                            resolved_track.title,
+                            guild_id,
+                        )
+                        state.current = None
+                        await self._notify_text_channel_error(
+                            guild,
+                            state,
+                            "Audio Playback Error",
+                            f"FFmpeg could not start playback for **{resolved_track.title}**: {exc}",
+                        )
+                        continue
+
+                    vc = guild.voice_client
+                    if not isinstance(vc, discord.VoiceClient) or not vc.is_connected():
+                        logger.warning(
+                            "VoiceClient disconnected right before vc.play() in guild %s.",
+                            guild_id,
+                        )
+                        state.current = None
+                        return
+
+                    self._cancel_inactivity_timer(state)
+                    state.current = resolved_track
+                    state.skipping = False
+
+                    def _after_playback(error: Exception | None) -> None:
                         try:
-                            await _send_now_playing_card(
-                                channel, resolved_track, state.loop_mode
+                            if error is not None:
+                                logger.exception(
+                                    "Dhwani voice playback error in guild %s: %r",
+                                    guild_id,
+                                    error,
+                                    exc_info=error if isinstance(error, BaseException) else None,
+                                )
+                                print(
+                                    f"[Dhwani Music] Playback error in guild {guild_id}: {error}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                            fut = asyncio.run_coroutine_threadsafe(
+                                self._on_track_finished(guild_id, had_error=error is not None),
+                                self.bot.loop,
                             )
-                        except discord.HTTPException:
+                            fut.add_done_callback(self._log_future_exception)
+                        except Exception:
+                            logger.exception(
+                                "Unhandled exception inside _after_playback callback for guild %s.",
+                                guild_id,
+                            )
+
+                    try:
+                        logger.info(
+                            "Dhwani starting playback in guild %s: '%s' (source=%s)",
+                            guild_id,
+                            resolved_track.title,
+                            resolved_track.source,
+                        )
+                        vc.play(audio_source, after=_after_playback)
+                    except Exception as exc:
+                        logger.exception(
+                            "vc.play() failed for '%s' in guild %s.",
+                            resolved_track.title,
+                            guild_id,
+                        )
+                        state.current = None
+                        state.skipping = False
+                        try:
+                            audio_source.cleanup()
+                        except Exception:
                             pass
-                return
+                        await self._notify_text_channel_error(
+                            guild,
+                            state,
+                            "Audio Playback Error",
+                            f"Failed to play **{resolved_track.title}**: {exc}",
+                        )
+                        continue
 
+                    await self._sync_presence(resolved_track)
+                    if state.text_channel_id:
+                        channel = guild.get_channel(state.text_channel_id)
+                        if isinstance(channel, discord.abc.Messageable):
+                            try:
+                                await _send_now_playing_card(
+                                    channel, resolved_track, state.loop_mode
+                                )
+                            except discord.HTTPException:
+                                pass
+                    return
+
+                state.current = None
+                await self._sync_presence(None)
+                await self._schedule_inactivity_disconnect(guild_id)
+        except Exception:
+            logger.exception("Unhandled exception in _play_next for guild %s.", guild_id)
             state.current = None
+            state.skipping = False
             await self._sync_presence(None)
-            await self._schedule_inactivity_disconnect(guild_id)
 
-    async def _on_track_finished(self, guild_id: int) -> None:
+    async def _on_track_finished(
+        self, guild_id: int, *, had_error: bool = False
+    ) -> None:
         state = self._get_state(guild_id)
         async with state.lock:
             if state.stopping:
                 state.skipping = False
+                state.current = None
                 return
             finished_track = state.current
             was_skipped = state.skipping
             state.skipping = False
             state.current = None
 
-            if finished_track is not None:
+            if finished_track is not None and not had_error:
                 if state.loop_mode == "track" and not was_skipped:
                     state.queue.appendleft(finished_track)
                 elif state.loop_mode == "queue":
@@ -918,17 +1109,35 @@ class MusicCog(commands.Cog, name="Music"):
 
         try:
             spotify_match = SPOTIFY_URL_RE.search(clean_query)
+            short_match = SPOTIFY_SHORT_URL_RE.search(clean_query)
             if spotify_match:
                 kind = spotify_match.group(1) or spotify_match.group(3)
                 item_id = spotify_match.group(2) or spotify_match.group(4)
                 tracks = await self._resolve_spotify_tracks(
                     kind, item_id, ctx.author
                 )
+            elif short_match:
+                tracks = await self._resolve_spotify_tracks(
+                    None, None, ctx.author, short_url=short_match.group(0)
+                )
             elif lower_query.startswith("sp "):
                 sp_query = clean_query[3:].strip()
                 if not sp_query:
-                    raise MusicError("Provide a song name after `sp `, e.g. `?play sp blinding lights`.")
-                tracks = await self._search_spotify_track(sp_query, ctx.author)
+                    raise MusicError("Provide a Spotify link or song name after `sp `. ")
+                sp_url_match = SPOTIFY_URL_RE.search(sp_query)
+                sp_short_match = SPOTIFY_SHORT_URL_RE.search(sp_query)
+                if sp_url_match:
+                    kind = sp_url_match.group(1) or sp_url_match.group(3)
+                    item_id = sp_url_match.group(2) or sp_url_match.group(4)
+                    tracks = await self._resolve_spotify_tracks(
+                        kind, item_id, ctx.author
+                    )
+                elif sp_short_match:
+                    tracks = await self._resolve_spotify_tracks(
+                        None, None, ctx.author, short_url=sp_short_match.group(0)
+                    )
+                else:
+                    tracks = await self._resolve_youtube_tracks(sp_query, ctx.author)
             elif lower_query.startswith("yt "):
                 yt_query = clean_query[3:].strip()
                 if not yt_query:
@@ -948,7 +1157,12 @@ class MusicCog(commands.Cog, name="Music"):
         state.queue.extend(added)
         self._cancel_inactivity_timer(state)
 
-        was_idle = not vc.is_playing() and not vc.is_paused() and state.current is None
+        is_idle = not vc.is_playing() and not vc.is_paused()
+        if is_idle and state.current is not None:
+            # Clear stale current track if playback died without clearing state.
+            state.current = None
+            state.skipping = False
+
         if len(added) == 1:
             t = added[0]
             msg = (
@@ -961,11 +1175,11 @@ class MusicCog(commands.Cog, name="Music"):
 
         await send_success(
             ctx,
-            "Starting Playback" if was_idle else "Added to Queue",
+            "Starting Playback" if is_idle else "Added to Queue",
             msg,
         )
 
-        if was_idle:
+        if is_idle:
             await self._play_next(ctx.guild.id)
 
     @commands.hybrid_command(name="pause", description="Pause the current track.")

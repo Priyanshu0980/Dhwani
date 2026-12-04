@@ -655,7 +655,7 @@ class ChatCog(commands.Cog, name="Chat"):
             await send_error(
                 interaction,
                 "Permission Denied",
-                "Only **Server Admins**, **Bot Admins**, or the **Server Owner** can configure AI chat.",
+                "You are not allowed to use this command.",
             )
             return False
         return True

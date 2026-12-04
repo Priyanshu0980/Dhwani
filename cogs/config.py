@@ -75,7 +75,7 @@ class ConfigCog(commands.Cog, name="Config"):
             await send_error(
                 ctx,
                 "Permission Denied",
-                "Only the **Server Owner**, **Server Administrators**, and **Bot Admins** can use `?config` commands.",
+                "You are not allowed to use this command.",
             )
             return False
         return True
@@ -192,7 +192,7 @@ class ConfigCog(commands.Cog, name="Config"):
             await send_error(
                 ctx,
                 "Permission Denied",
-                "Only the **Server Owner** or **Server Administrators** can add or remove Bot Admins.",
+                "You are not allowed to use this command.",
             )
             return
         if user.bot:
@@ -1007,7 +1007,7 @@ class ConfigCog(commands.Cog, name="Config"):
             await send_error(
                 ctx,
                 "Permission Denied",
-                "Only the **Server Owner** or **Server Administrators** can run `?setup`.",
+                "You are not allowed to use this command.",
             )
             return
 

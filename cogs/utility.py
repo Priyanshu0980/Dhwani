@@ -40,7 +40,7 @@ class UtilityCog(commands.Cog, name="Utility"):
             await send_error(
                 responder,
                 "Permission Denied",
-                "Only the **Server Owner**, **Server Administrators**, **Management**, or configured **Mod Roles** can change nicknames.",
+                "You are not allowed to use this command.",
             )
             return
 
@@ -75,7 +75,7 @@ class UtilityCog(commands.Cog, name="Utility"):
                 await send_error(
                     responder,
                     "Role Hierarchy Conflict",
-                    f"Your highest role must be strictly higher than {target.mention}'s highest role.",
+                    "You are not allowed to change this member's nickname.",
                 )
                 return
 

@@ -1,4 +1,4 @@
-"""Interactive module-based ?help / /help command guide for Dhwani."""
+"""Minimal, clutter-free interactive ?help / /help command guide for Dhwani."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from database import DEFAULT_PREFIX
@@ -20,32 +21,35 @@ class HelpModule:
     """Definition of a bot module shown in the ?help dropdown."""
 
     key: str
+    emoji: str
     label: str
-    summary: str
+    aliases: tuple[str, ...]
     commands_template: str
 
 
 HELP_MODULES: tuple[HelpModule, ...] = (
     HelpModule(
         key="setup_config",
+        emoji="⚙️",
         label="Setup & Config",
-        summary="Server setup wizard, prefixes, staff tiers, and log channels.",
+        aliases=("setup", "config", "cfg", "prefix", "prefixes", "setupconfig", "setup & config"),
         commands_template=(
-            "`{p}setup` — Interactive setup wizard & auto-creator (Admin+)\n"
+            "`{p}setup` — Interactive setup wizard & auto-creator\n"
             "`{p}config` — View Bot Admins, Management roles, and channels\n"
             "`{p}config bot-admin @user` • `{p}config management @role`\n"
             "`{p}config vc-mod [@role]` (`vcmod`) • `{p}config chat-mod [@role]` (`chatmod`)\n"
             "`{p}config jail-role [@role]` • `{p}config jail/punishments/modlogs [#ch]`\n"
-            "`{p}prefix add/set/remove/list <prefix>` (Admin+)"
+            "`{p}prefix add/set/remove/list <prefix>`"
         ),
     ),
     HelpModule(
         key="roles",
+        emoji="🎭",
         label="Roles",
-        summary="Interactive role dropdowns and instant `?bind_name` role toggles.",
+        aliases=("role", "roles", "bind", "binds"),
         commands_template=(
-            "`{p}role add @user` — Multi-select dropdown to add authorized roles\n"
-            "`{p}role remove @user` — Multi-select dropdown to remove authorized roles\n"
+            "`{p}role add @user` — Dropdown to add authorized roles\n"
+            "`{p}role remove @user` — Dropdown to remove authorized roles\n"
             "`{p}<bind_name> @user` — Instantly toggle a Mod or Binded role\n"
             "`{p}config mod @role <name>` • `{p}config mod-list [@role]`\n"
             "`{p}config mod-add @role <names>` • `{p}config mod-remove @role <names>`\n"
@@ -54,36 +58,39 @@ HELP_MODULES: tuple[HelpModule, ...] = (
     ),
     HelpModule(
         key="chatmod",
+        emoji="🛡️",
         label="Chat Moderation",
-        summary="Warnings, timeouts, jails, purge, cases, and channel locks.",
+        aliases=("chatmod", "chat mod", "chat moderation", "chat", "mod", "moderation"),
         commands_template=(
             "`{p}warn @user <reason>` • `{p}unwarn @user <warn_id>` • `{p}warnings @user`\n"
             "`{p}mute @user [duration] [reason]` (1m–28d, default 4h) • `{p}unmute @user`\n"
             "`{p}jail @user [duration] [reason]` (min 1h, default 4h) • `{p}unjail @user`\n"
-            "`{p}purge <1-50>` • `{p}purge @user <1-50>` • `{p}purge bots <1-50>` (Mgmt+)\n"
-            "`{p}chathistory @user` (`{p}history`) • `{p}cases @user` (Mgmt+)\n"
-            "`{p}lock` • `{p}unlock` (Admin+)"
+            "`{p}purge <1-50>` • `{p}purge @user <1-50>` • `{p}purge bots <1-50>`\n"
+            "`{p}chathistory @user` (`{p}history`) • `{p}cases @user`\n"
+            "`{p}lock` • `{p}unlock`"
         ),
     ),
     HelpModule(
         key="vc",
+        emoji="🔊",
         label="Voice Channel",
-        summary="VC requests, drag/pull, VC mute/deafen/ban, and VC bomb.",
+        aliases=("vc", "voice", "voice channel", "voicechannel"),
         commands_template=(
             "`{p}vcreq @user` • `{p}vcinv @user` — Member VC join requests & invites\n"
-            "`{p}vcdragme @user` • `{p}vcmute` / `{p}vcunmute` • `{p}vcdeaf` / `{p}vcundeaf` (VC Mod+)\n"
-            "`{p}vchistory @user` — Paginated VC punishment history (VC Mod+)\n"
-            "`{p}vcpull @user` • `{p}vcdrag @user #vc` • `{p}vcdc @user` (Mgmt+)\n"
-            "`{p}vcban @user [dur] [reason]` • `{p}vcunban @user` (Mgmt+)\n"
-            "`{p}vcpullall #vc` • `{p}vcbomb @user` • `{p}vcbomb stop @user` (Admin+)"
+            "`{p}vcdragme @user` • `{p}vcmute` / `{p}vcunmute` • `{p}vcdeaf` / `{p}vcundeaf`\n"
+            "`{p}vchistory @user` — Paginated VC punishment history\n"
+            "`{p}vcpull @user` • `{p}vcdrag @user #vc` • `{p}vcdc @user`\n"
+            "`{p}vcban @user [dur] [reason]` • `{p}vcunban @user`\n"
+            "`{p}vcpullall #vc` • `{p}vcbomb @user` • `{p}vcbomb stop @user`"
         ),
     ),
     HelpModule(
         key="music",
+        emoji="🎵",
         label="Music",
-        summary="YouTube & Spotify playback with queue controls and 24/7 mode.",
+        aliases=("music", "song", "songs"),
         commands_template=(
-            "`{p}join` — Join your voice channel • `{p}247` — Toggle 24/7 stay mode\n"
+            "`{p}join` — Join your voice channel • `{p}247` — Toggle 24/7 mode\n"
             "`{p}play <query/url>` • `{p}play sp <query>` • `{p}play yt <query>`\n"
             "`{p}pause` • `{p}resume` • `{p}skip` • `{p}stop`\n"
             "`{p}loop [track|queue]` • `{p}shuffle` • `{p}queue`"
@@ -91,33 +98,35 @@ HELP_MODULES: tuple[HelpModule, ...] = (
     ),
     HelpModule(
         key="ai",
+        emoji="🤖",
         label="AI Chat",
-        summary="Natural conversation in activated channels (slash config only).",
+        aliases=("ai", "aichat", "ai chat", "chatbot"),
         commands_template=(
             "`/activate [channel]` — Enable selective AI replies in a channel\n"
             "`/disable [channel]` — Disable auto-chiming in a channel\n"
-            "`/proactive <on|off>` — Toggle quiet-chat pings (Admin/Bot Admin)\n"
+            "`/proactive <on|off>` — Toggle quiet-chat pings\n"
             "Tag **@Dhwani**, reply to her, or say `dhwani` in chat anywhere."
         ),
     ),
     HelpModule(
         key="branding",
+        emoji="🎨",
         label="Branding",
-        summary="Custom per-server avatar, banner, bio, color, and name font.",
+        aliases=("brand", "branding"),
         commands_template=(
             "`{p}brand` — View current per-server branding settings\n"
             "`{p}brand avatar <url/attachment>` • `{p}brand banner <url/attachment>`\n"
             "`{p}brand bio <text>` • `{p}brand color <hex>`\n"
-            "`{p}brand font <font> [effect] [hex]` • `{p}brand font reset`\n"
             "`{p}brand reset` — Reset server branding to defaults"
         ),
     ),
     HelpModule(
         key="utility",
+        emoji="🔧",
         label="Utility",
-        summary="Nickname manager, AFK system, avatars, banners, and latency.",
+        aliases=("utility", "util", "utils", "nick", "afk"),
         commands_template=(
-            "`{p}nick [@user] [name/reset]` — Change or reset nicknames (Mod+)\n"
+            "`{p}nick [@user] [name/reset]` — Change or reset nicknames\n"
             "`{p}afk [reason]` — Set AFK status with mention tracking\n"
             "`{p}avatar [@user]` (`{p}av`) • `{p}banner [@user]`\n"
             "`{p}serveravatar [@user]` (`{p}sav`) • `{p}serverbanner [@user]` (`{p}sbanner`)\n"
@@ -128,16 +137,33 @@ HELP_MODULES: tuple[HelpModule, ...] = (
 
 MODULES_BY_KEY: dict[str, HelpModule] = {m.key: m for m in HELP_MODULES}
 
+MODULE_ALIAS_MAP: dict[str, str] = {}
+for _mod in HELP_MODULES:
+    MODULE_ALIAS_MAP[_mod.key.lower()] = _mod.key
+    MODULE_ALIAS_MAP[_mod.label.lower()] = _mod.key
+    for _alias in _mod.aliases:
+        MODULE_ALIAS_MAP[_alias.lower()] = _mod.key
+
+
+def resolve_help_module_key(raw: str | None) -> str:
+    """Resolve user-supplied module name/shortcut to a module key, or 'overview'."""
+    if not raw:
+        return "overview"
+    cleaned = " ".join(raw.strip().lower().split())
+    if not cleaned:
+        return "overview"
+    return MODULE_ALIAS_MAP.get(cleaned, "overview")
+
 
 class HelpModuleSelect(discord.ui.Select):
-    """Dropdown selector to switch between Overview and individual Dhwani modules."""
+    """Sleek dropdown selector with only label and emoji per option."""
 
     def __init__(self, current_key: str = "overview") -> None:
         options = [
             discord.SelectOption(
-                label="Main Overview",
+                label="Overview",
                 value="overview",
-                description="Browse all Dhwani modules",
+                emoji="🏠",
                 default=(current_key == "overview"),
             )
         ]
@@ -146,12 +172,12 @@ class HelpModuleSelect(discord.ui.Select):
                 discord.SelectOption(
                     label=mod.label,
                     value=mod.key,
-                    description=mod.summary[:100],
+                    emoji=mod.emoji,
                     default=(current_key == mod.key),
                 )
             )
         super().__init__(
-            placeholder="Select a module to view its commands...",
+            placeholder="Select a module...",
             min_values=1,
             max_values=1,
             options=options,
@@ -186,7 +212,7 @@ class HelpModuleSelect(discord.ui.Select):
 
 
 class HelpView(discord.ui.View):
-    """Interactive module-based ?help view locked to the command invoker."""
+    """Minimal interactive module-based ?help view locked to the command invoker."""
 
     def __init__(
         self,
@@ -196,6 +222,7 @@ class HelpView(discord.ui.View):
         server_label: str,
         primary_prefix: str,
         all_prefixes: list[str],
+        selected_key: str = "overview",
     ) -> None:
         super().__init__(timeout=60)
         self.invoker_id = invoker_id
@@ -203,20 +230,18 @@ class HelpView(discord.ui.View):
         self.server_label = server_label
         self.primary_prefix = primary_prefix
         self.all_prefixes = all_prefixes
-        self.selected_key = "overview"
+        self.selected_key = selected_key if selected_key in MODULES_BY_KEY else "overview"
         self.message: discord.Message | None = None
         self.add_item(HelpModuleSelect(self.selected_key))
 
     def build_embed(self) -> discord.Embed:
-        prefix_list = ", ".join(f"`{p}`" for p in self.all_prefixes)
         if self.selected_key == "overview":
-            lines = [f"**{m.label}** — {m.summary}" for m in HELP_MODULES]
+            lines = [f"{m.emoji} **{m.label}**" for m in HELP_MODULES]
             return info_embed(
                 f"Dhwani Help — {self.server_label}",
                 (
-                    f"Prefixes: {prefix_list} • Slash `/` supported\n"
-                    "Pick a module below to view its commands:\n\n"
-                    + "\n".join(lines)
+                    "\n".join(lines)
+                    + f"\n\nSelect a module below or run `{self.primary_prefix}help <module>`."
                 ),
                 guild_id=self.guild_id,
             )
@@ -224,8 +249,8 @@ class HelpView(discord.ui.View):
         mod = MODULES_BY_KEY[self.selected_key]
         body = mod.commands_template.format(p=self.primary_prefix)
         return info_embed(
-            f"Dhwani Help • {mod.label}",
-            f"{mod.summary}\n\n{body}",
+            f"{mod.emoji} {mod.label}",
+            body,
             guild_id=self.guild_id,
         )
 
@@ -244,16 +269,24 @@ class HelpView(discord.ui.View):
 
 
 class HelpCog(commands.Cog, name="Help"):
-    """Interactive module-based ?help / /help command."""
+    """Minimal interactive module-based ?help / /help command."""
 
     def __init__(self, bot: DhwaniBot) -> None:
         self.bot = bot
 
     @commands.hybrid_command(
         name="help",
-        description="Browse Dhwani's modules and commands interactively.",
+        description="Browse Dhwani's modules and commands.",
     )
-    async def help_cmd(self, ctx: commands.Context[DhwaniBot]) -> None:
+    @app_commands.describe(
+        module_name="Optional module name (config, roles, chatmod, vc, music, ai, branding, utility)."
+    )
+    async def help_cmd(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        *,
+        module_name: str | None = None,
+    ) -> None:
         if ctx.guild is not None:
             prefixes = await self.bot.db.get_prefixes_ordered(ctx.guild.id)
             primary = prefixes[0]
@@ -265,12 +298,14 @@ class HelpCog(commands.Cog, name="Help"):
             server_label = "Discord"
             guild_id = None
 
+        selected_key = resolve_help_module_key(module_name)
         view = HelpView(
             invoker_id=ctx.author.id,
             guild_id=guild_id,
             server_label=server_label,
             primary_prefix=primary,
             all_prefixes=prefixes,
+            selected_key=selected_key,
         )
         sent = await ctx.send(
             embed=view.build_embed(),

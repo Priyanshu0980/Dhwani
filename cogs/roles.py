@@ -452,7 +452,7 @@ class RolesCog(commands.Cog, name="Roles"):
                 await send_error(
                     message.channel,
                     "Permission Denied",
-                    "Only the **Server Owner**, **Server Administrators**, or **Management Roles** can toggle Mod roles.",
+                    "You are not allowed to use this command.",
                 )
                 return
 
@@ -492,7 +492,7 @@ class RolesCog(commands.Cog, name="Roles"):
                 await send_error(
                     message.channel,
                     "Permission Denied",
-                    f"You are not authorized to assign `{binded_entry.bind_name}`.",
+                    "You are not allowed to use this command.",
                 )
                 return
 
@@ -575,7 +575,7 @@ class RolesCog(commands.Cog, name="Roles"):
             await send_error(
                 ctx,
                 "Permission Denied",
-                "You do not have permission to manage any roles (or none are configured for your tier).",
+                "You are not allowed to use this command.",
             )
             return
 

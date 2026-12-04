@@ -48,7 +48,7 @@ class SetupCog(commands.Cog, name="Setup"):
             await send_error(
                 ctx,
                 "Permission Denied",
-                "Only **Server Administrators** (or the **Server Owner**) can edit prefixes.",
+                "You are not allowed to use this command.",
             )
             return False
         return True

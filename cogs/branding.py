@@ -1,10 +1,9 @@
-"""Admin-only per-server branding commands (?brand avatar/banner/bio/color/font/reset)."""
+"""Admin-only per-server branding commands (?brand avatar/banner/bio/color/reset)."""
 
 from __future__ import annotations
 
 import base64
 import logging
-import os
 import re
 from typing import TYPE_CHECKING, Any
 
@@ -12,6 +11,7 @@ import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
+from discord.http import Route
 
 from utils.embeds import send_error, send_info, send_neutral, send_success
 from utils.permissions import is_bot_admin
@@ -21,7 +21,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("dhwani.branding")
 
-DISCORD_API_BASE = "https://discord.com/api/v10"
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DhwaniBot/1.0"
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 ALLOWED_IMAGE_MIMES: dict[str, str] = {
@@ -32,28 +31,9 @@ ALLOWED_IMAGE_MIMES: dict[str, str] = {
     "image/webp": "image/webp",
 }
 HEX_COLOR_RE = re.compile(r"^(?:#|0x)?([0-9A-Fa-f]{6})$")
-
-FONT_IDS: dict[str, int] = {
-    "default": 11,
-    "ggsans": 11,
-    "gg_sans": 11,
-    "tempo": 12,
-    "sakura": 3,
-    "jellybean": 4,
-    "modern": 6,
-    "medieval": 7,
-    "8bit": 8,
-    "eightbit": 8,
-    "vampyre": 10,
-}
-
-EFFECT_IDS: dict[str, int] = {
-    "solid": 1,
-    "gradient": 2,
-    "neon": 3,
-    "toon": 4,
-    "pop": 5,
-}
+RATE_LIMIT_MEDIA_MSG = (
+    "Discord rate-limited this update. Wait 10–15 minutes before changing the avatar/banner again."
+)
 
 
 class BrandingCog(commands.Cog, name="Branding"):
@@ -72,14 +52,54 @@ class BrandingCog(commands.Cog, name="Branding"):
             await send_error(
                 ctx,
                 "Permission Denied",
-                "Only the **Server Owner**, **Bot Admins**, or the **Bot Owner** can customize branding.",
+                "You are not allowed to use this command.",
             )
             return False
         return True
 
-    def _get_bot_token(self) -> str:
-        token = getattr(self.bot.http, "token", None) or os.getenv("DISCORD_TOKEN", "")
-        return str(token).strip()
+    async def _patch_guild_member_profile(
+        self,
+        guild_id: int,
+        payload: dict[str, Any],
+        *,
+        verify_hash_key: str | None = None,
+    ) -> tuple[dict[str, Any] | None, bool, str | None]:
+        """Patch /guilds/{guild_id}/members/@me via bot.http.
+
+        Returns (data, is_rate_limited, error_message).
+        """
+        route = Route("PATCH", "/guilds/{guild_id}/members/@me", guild_id=guild_id)
+        try:
+            raw = await self.bot.http.request(route, json=payload)
+            data = raw if isinstance(raw, dict) else {}
+        except discord.HTTPException as exc:
+            logger.exception("Failed %s %s", route.method, route.url)
+            combined_text = f"{exc.text or ''} {exc}".lower()
+            if "too fast" in combined_text:
+                return None, True, RATE_LIMIT_MEDIA_MSG
+            if exc.status == 429:
+                return (
+                    None,
+                    True,
+                    "Discord rate-limited profile changes for this server. Wait a bit and try again.",
+                )
+            if exc.status == 403:
+                return (
+                    None,
+                    False,
+                    f"Discord rejected the update (403 Forbidden): HTTP {exc.status}: {exc.text or exc}",
+                )
+            return None, False, f"HTTP {exc.status}: {exc.text or exc}"
+
+        if verify_hash_key is not None:
+            hash_val = data.get(verify_hash_key)
+            if not hash_val:
+                return (
+                    None,
+                    False,
+                    f"Discord returned `200 OK` without an updated `{verify_hash_key}` hash.",
+                )
+        return data, False, None
 
     @staticmethod
     def _validate_content_type(content_type: str | None) -> str | None:
@@ -140,72 +160,9 @@ class BrandingCog(commands.Cog, name="Branding"):
             return await self._download_as_data_uri(image_url)
         return None, "Provide an image URL or attach an image file."
 
-    async def _raw_discord_patch(
-        self, endpoint: str, payload: dict[str, Any]
-    ) -> tuple[int, dict[str, Any] | None, str | None]:
-        """Send raw PATCH to Discord REST API v10 and return (status, json_body, error_text)."""
-        token = self._get_bot_token()
-        if not token:
-            return 0, None, "Bot token is unavailable."
-
-        url = f"{DISCORD_API_BASE}{endpoint}"
-        headers = {
-            "Authorization": f"Bot {token}",
-            "Content-Type": "application/json",
-            "User-Agent": USER_AGENT,
-        }
-        try:
-            timeout = aiohttp.ClientTimeout(total=15)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.patch(url, headers=headers, json=payload) as resp:
-                    body_text = await resp.text()
-                    try:
-                        data = await resp.json(content_type=None)
-                    except Exception:
-                        data = None
-                    if resp.status == 200:
-                        return 200, data if isinstance(data, dict) else {}, None
-                    if isinstance(data, dict) and data.get("message"):
-                        err_msg = f"HTTP {resp.status}: {data['message']}"
-                        if data.get("errors"):
-                            err_msg += f" ({data['errors']})"
-                    else:
-                        err_msg = f"HTTP {resp.status}: {body_text[:250] or 'Unknown error'}"
-                    return resp.status, data if isinstance(data, dict) else None, err_msg
-        except Exception as exc:
-            logger.exception("Failed PATCH %s", endpoint)
-            return 0, None, f"Network error calling Discord API: {exc}"
-
-    async def _patch_guild_member_profile(
-        self,
-        guild_id: int,
-        payload: dict[str, Any],
-        *,
-        verify_hash_key: str | None = None,
-    ) -> tuple[dict[str, Any] | None, str | None]:
-        """Patch /guilds/{guild_id}/members/@me and verify 200 OK (+ hash when requested)."""
-        status, data, err = await self._raw_discord_patch(
-            f"/guilds/{guild_id}/members/@me", payload
-        )
-        if status != 200 or err:
-            if status == 429:
-                return None, "Discord rate-limited profile changes for this server. Wait a bit and try again."
-            if status == 403:
-                return None, f"Discord rejected the update (403 Forbidden): {err}"
-            return None, err or "Discord API rejected the update."
-
-        if verify_hash_key is not None:
-            hash_val = (data or {}).get(verify_hash_key)
-            if not hash_val:
-                return (
-                    None,
-                    f"Discord returned `200 OK` without an updated `{verify_hash_key}` hash.",
-                )
-        return data, None
-
     @commands.hybrid_group(
         name="brand",
-        description="Customize Dhwani's per-server avatar, banner, bio, color, and font.",
+        description="Customize Dhwani's per-server avatar, banner, bio, and color.",
     )
     @commands.guild_only()
     async def brand_group(self, ctx: commands.Context[DhwaniBot]) -> None:
@@ -229,8 +186,7 @@ class BrandingCog(commands.Cog, name="Branding"):
             f"Server Branding — {ctx.guild.name}",
             (
                 f"`{p}brand avatar <url/attachment>` • `{p}brand banner <url/attachment>`\n"
-                f"`{p}brand bio <text>` • `{p}brand color <hex>`\n"
-                f"`{p}brand font <font> [effect] [hex]` • `{p}brand reset`"
+                f"`{p}brand bio <text>` • `{p}brand color <hex>` • `{p}brand reset`"
             ),
             fields=[
                 ("Accent Color", color_disp),
@@ -261,9 +217,12 @@ class BrandingCog(commands.Cog, name="Branding"):
             await send_error(ctx, "Invalid Avatar", err or "Invalid image.")
             return
 
-        data, api_err = await self._patch_guild_member_profile(
+        data, is_rate_limited, api_err = await self._patch_guild_member_profile(
             ctx.guild.id, {"avatar": data_uri}, verify_hash_key="avatar"
         )
+        if is_rate_limited:
+            await send_neutral(ctx, "Rate Limited", api_err or RATE_LIMIT_MEDIA_MSG)
+            return
         if api_err or data is None:
             await send_error(ctx, "Avatar Update Failed", api_err or "Failed to verify avatar update.")
             return
@@ -298,9 +257,12 @@ class BrandingCog(commands.Cog, name="Branding"):
             await send_error(ctx, "Invalid Banner", err or "Invalid image.")
             return
 
-        data, api_err = await self._patch_guild_member_profile(
+        data, is_rate_limited, api_err = await self._patch_guild_member_profile(
             ctx.guild.id, {"banner": data_uri}, verify_hash_key="banner"
         )
+        if is_rate_limited:
+            await send_neutral(ctx, "Rate Limited", api_err or RATE_LIMIT_MEDIA_MSG)
+            return
         if api_err or data is None:
             await send_error(ctx, "Banner Update Failed", api_err or "Failed to verify banner update.")
             return
@@ -332,7 +294,7 @@ class BrandingCog(commands.Cog, name="Branding"):
             )
             return
 
-        _, api_err = await self._patch_guild_member_profile(ctx.guild.id, {"bio": clean})
+        _, _, api_err = await self._patch_guild_member_profile(ctx.guild.id, {"bio": clean})
         if api_err:
             await send_error(ctx, "Bio Update Failed", api_err)
             return
@@ -373,108 +335,6 @@ class BrandingCog(commands.Cog, name="Branding"):
         )
 
     @brand_group.command(
-        name="font",
-        description="Set or reset Dhwani's Discord display name style.",
-    )
-    @app_commands.describe(
-        font_name="Font name (default, ggsans, tempo, sakura, jellybean, modern, medieval, 8bit, vampyre, or reset).",
-        effect="Optional effect (solid, gradient, neon, toon, pop).",
-        hex_color="Optional 6-digit hex color (e.g. #FF6B8B).",
-    )
-    async def brand_font(
-        self,
-        ctx: commands.Context[DhwaniBot],
-        font_name: str,
-        effect: str = "solid",
-        hex_color: str | None = None,
-    ) -> None:
-        if not await self._require_admin(ctx) or ctx.guild is None:
-            return
-        await ctx.defer()
-
-        clean_font = font_name.strip().lower().replace("-", "")
-        if clean_font == "reset":
-            payload: dict[str, Any] = {"display_name_styles": None}
-            desc_ok = f"Reset Dhwani's display name style in **{ctx.guild.name}**."
-        else:
-            font_id = FONT_IDS.get(clean_font)
-            if font_id is None:
-                available = "`default`, `ggsans`, `tempo`, `sakura`, `jellybean`, `modern`, `medieval`, `8bit`, `vampyre`"
-                await send_error(
-                    ctx,
-                    "Unknown Font",
-                    f"Available fonts: {available} (or `reset`).",
-                )
-                return
-
-            clean_effect = effect.strip().lower()
-            resolved_hex = hex_color
-            if resolved_hex is None and HEX_COLOR_RE.match(effect.strip()):
-                resolved_hex = effect.strip()
-                clean_effect = "solid"
-
-            effect_id = EFFECT_IDS.get(clean_effect)
-            if effect_id is None:
-                await send_error(
-                    ctx,
-                    "Unknown Effect",
-                    "Available effects: `solid`, `gradient`, `neon`, `toon`, `pop`.",
-                )
-                return
-
-            if resolved_hex is not None:
-                match = HEX_COLOR_RE.match(resolved_hex.strip())
-                if not match:
-                    await send_error(
-                        ctx,
-                        "Invalid Hex Color",
-                        "Provide a valid 6-digit hex color such as `#FF6B8B` or `3498DB`.",
-                    )
-                    return
-                color_int = int(match.group(1), 16)
-            else:
-                branding = await self.bot.db.get_branding(ctx.guild.id)
-                color_int = (
-                    branding.accent_color
-                    if branding.accent_color is not None
-                    else 0x3498DB
-                )
-
-            colors = (
-                [color_int, 0xFFFFFF if color_int != 0xFFFFFF else 0x3498DB]
-                if clean_effect == "gradient"
-                else [color_int]
-            )
-            payload = {
-                "display_name_styles": {
-                    "font_id": font_id,
-                    "effect_id": effect_id,
-                    "colors": colors,
-                }
-            }
-            desc_ok = (
-                f"Applied display name style: font `{clean_font}`, "
-                f"effect `{clean_effect}`, color `#{color_int:06X}`."
-            )
-
-        status, _, err = await self._raw_discord_patch(
-            f"/guilds/{ctx.guild.id}/members/@me", payload
-        )
-        if status != 200:
-            fallback_status, _, fallback_err = await self._raw_discord_patch(
-                "/users/@me", payload
-            )
-            if fallback_status != 200:
-                await send_error(
-                    ctx,
-                    "Display Name Style Rejected",
-                    f"Discord API rejected `display_name_styles`:\n{fallback_err or err}",
-                )
-                return
-
-        await send_success(ctx, "Display Name Style Updated", desc_ok)
-
-    @brand_group.command(
         name="reset",
         description="Reset all per-server branding back to Dhwani's defaults.",
     )
@@ -483,7 +343,7 @@ class BrandingCog(commands.Cog, name="Branding"):
             return
         await ctx.defer()
 
-        _, api_err = await self._patch_guild_member_profile(
+        _, _, api_err = await self._patch_guild_member_profile(
             ctx.guild.id, {"avatar": None, "banner": None, "bio": None}
         )
         await self.bot.db.reset_branding(ctx.guild.id)
