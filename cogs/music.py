@@ -10,6 +10,7 @@ import random
 import re
 import shutil
 import sys
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -68,11 +69,11 @@ SPOTIFY_USER_AGENT = (
 )
 URL_RE = re.compile(r"^https?://", re.IGNORECASE)
 
-FFMPEG_BEFORE_OPTIONS = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+FFMPEG_RECONNECT_OPTIONS = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
 FFMPEG_OPTIONS = "-vn"
 
 YDL_OPTIONS: dict[str, Any] = {
-    "format": "bestaudio*/bestaudio/best",
+    "format": "bestaudio[protocol^=http][ext=webm]/bestaudio[protocol^=http]/bestaudio/best",
     "noplaylist": True,
     "ignoreerrors": False,
     "quiet": True,
@@ -324,17 +325,48 @@ class MusicCog(commands.Cog, name="Music"):
             raise MusicError(f"Could not extract audio from YouTube: {exc}") from exc
 
     @staticmethod
-    def _extract_user_agent(
+    def _extract_http_headers(
         info: dict[str, Any], fmt: dict[str, Any] | None = None
-    ) -> str | None:
-        for source in (fmt, info):
+    ) -> dict[str, str]:
+        merged: dict[str, str] = {}
+        for source in (info, fmt):
             if not source:
                 continue
             headers = source.get("http_headers") or {}
-            ua = headers.get("User-Agent") or headers.get("user-agent")
+            if isinstance(headers, dict):
+                for k, v in headers.items():
+                    if k and v is not None:
+                        merged[str(k)] = str(v)
+        return merged
+
+    @staticmethod
+    def _is_hls_stream(stream_url: str, protocol: str | None = None) -> bool:
+        lower_url = stream_url.lower()
+        lower_proto = (protocol or "").lower()
+        return ".m3u8" in lower_url or "m3u8" in lower_proto
+
+    @classmethod
+    def _build_ffmpeg_before_options(
+        cls,
+        stream_url: str,
+        http_headers: dict[str, str] | None = None,
+        *,
+        protocol: str | None = None,
+    ) -> str:
+        parts: list[str] = ["-loglevel", "warning"]
+        if not cls._is_hls_stream(stream_url, protocol):
+            parts.append(FFMPEG_RECONNECT_OPTIONS)
+
+        if http_headers:
+            ua = next(
+                (v for k, v in http_headers.items() if k.lower() == "user-agent" and v),
+                None,
+            )
             if ua:
-                return str(ua)
-        return None
+                safe_ua = ua.replace('"', "")
+                parts.append(f'-user_agent "{safe_ua}"')
+
+        return " ".join(parts)
 
     @staticmethod
     def _is_direct_media_url(url: str | None, webpage_url: str | None = None) -> bool:
@@ -353,7 +385,7 @@ class MusicCog(commands.Cog, name="Music"):
     @classmethod
     def _pick_audio_stream_url(
         cls, info: dict[str, Any]
-    ) -> tuple[str | None, str | None]:
+    ) -> tuple[str | None, dict[str, str], str | None]:
         webpage_url = info.get("webpage_url")
         formats = info.get("formats") or []
 
@@ -368,17 +400,29 @@ class MusicCog(commands.Cog, name="Music"):
         ]
         if direct_audio_only:
             best = max(direct_audio_only, key=lambda f: float(f.get("abr") or 0))
-            return str(best["url"]), cls._extract_user_agent(info, best)
+            return (
+                str(best["url"]),
+                cls._extract_http_headers(info, best),
+                best.get("protocol"),
+            )
 
         # 2. Check requested_formats / top-level direct URL returned by yt-dlp.
         req_formats = info.get("requested_formats") or []
         for fmt in req_formats:
             if cls._is_direct_media_url(fmt.get("url"), webpage_url) and fmt.get("acodec") not in (None, "none"):
-                return str(fmt["url"]), cls._extract_user_agent(info, fmt)
+                return (
+                    str(fmt["url"]),
+                    cls._extract_http_headers(info, fmt),
+                    fmt.get("protocol"),
+                )
 
         direct = info.get("url")
         if cls._is_direct_media_url(direct, webpage_url) and info.get("acodec") != "none":
-            return str(direct), cls._extract_user_agent(info)
+            return (
+                str(direct),
+                cls._extract_http_headers(info),
+                info.get("protocol"),
+            )
 
         # 3. Any audio-only format (including m3u8 if that's all yt-dlp returned).
         audio_only = [
@@ -390,7 +434,11 @@ class MusicCog(commands.Cog, name="Music"):
         ]
         if audio_only:
             best = max(audio_only, key=lambda f: float(f.get("abr") or 0))
-            return str(best["url"]), cls._extract_user_agent(info, best)
+            return (
+                str(best["url"]),
+                cls._extract_http_headers(info, best),
+                best.get("protocol"),
+            )
 
         # 4. Muxed video+audio fallback (options='-vn' strips video cleanly).
         any_audio = [
@@ -401,16 +449,24 @@ class MusicCog(commands.Cog, name="Music"):
         ]
         if any_audio:
             chosen = any_audio[-1]
-            return str(chosen["url"]), cls._extract_user_agent(info, chosen)
+            return (
+                str(chosen["url"]),
+                cls._extract_http_headers(info, chosen),
+                chosen.get("protocol"),
+            )
 
         if cls._is_direct_media_url(direct, webpage_url):
-            return str(direct), cls._extract_user_agent(info)
-        return None, None
+            return (
+                str(direct),
+                cls._extract_http_headers(info),
+                info.get("protocol"),
+            )
+        return None, {}, None
 
     async def _resolve_stream_url(
         self, track: Track
-    ) -> tuple[str, str | None, Track]:
-        """Resolve a fresh direct audio stream URL and User-Agent right before FFmpeg starts."""
+    ) -> tuple[str, dict[str, str], str | None, Track]:
+        """Resolve a fresh direct audio stream URL, http_headers, and protocol before FFmpeg starts."""
         target = track.webpage_url or f"ytsearch1:{track.search_query}"
         info = await self._extract_yt_info(target, flat_playlist=False)
         if "entries" in info:
@@ -419,7 +475,7 @@ class MusicCog(commands.Cog, name="Music"):
                 raise MusicError(f"No YouTube match found for **{track.title}**.")
             info = entries[0]
 
-        stream_url, user_agent = self._pick_audio_stream_url(info)
+        stream_url, http_headers, protocol = self._pick_audio_stream_url(info)
         if not stream_url:
             raise MusicError(f"No playable audio stream found for **{track.title}**.")
 
@@ -434,7 +490,7 @@ class MusicCog(commands.Cog, name="Music"):
             duration=track.duration or info.get("duration"),
             thumbnail=track.thumbnail or info.get("thumbnail"),
         )
-        return stream_url, user_agent, resolved
+        return stream_url, http_headers, protocol, resolved
 
     @staticmethod
     def _parse_spotify_next_data(
@@ -791,9 +847,12 @@ class MusicCog(commands.Cog, name="Music"):
 
                     next_track = state.queue.popleft()
                     try:
-                        stream_url, user_agent, resolved_track = await self._resolve_stream_url(
-                            next_track
-                        )
+                        (
+                            stream_url,
+                            http_headers,
+                            protocol,
+                            resolved_track,
+                        ) = await self._resolve_stream_url(next_track)
                     except Exception as exc:
                         logger.exception(
                             "Failed to resolve track '%s' in guild %s",
@@ -809,10 +868,9 @@ class MusicCog(commands.Cog, name="Music"):
                         )
                         continue
 
-                    before_opts = FFMPEG_BEFORE_OPTIONS
-                    if user_agent:
-                        safe_ua = user_agent.replace('"', "")
-                        before_opts = f'{before_opts} -user_agent "{safe_ua}"'
+                    before_opts = self._build_ffmpeg_before_options(
+                        stream_url, http_headers, protocol=protocol
+                    )
 
                     stderr_target = sys.stderr if hasattr(sys.stderr, "fileno") else None
                     try:
@@ -849,20 +907,35 @@ class MusicCog(commands.Cog, name="Music"):
                     self._cancel_inactivity_timer(state)
                     state.current = resolved_track
                     state.skipping = False
+                    started_at = time.monotonic()
 
-                    def _after_playback(error: Exception | None) -> None:
+                    def _after_playback(
+                        error: Exception | None,
+                        track_title: str = resolved_track.title,
+                        play_start: float = started_at,
+                    ) -> None:
+                        elapsed = time.monotonic() - play_start
                         try:
+                            logger.info(
+                                "Dhwani playback callback triggered in guild %s after %.2fs (track='%s', error=%r)",
+                                guild_id,
+                                elapsed,
+                                track_title,
+                                error,
+                            )
+                            print(
+                                f"[Dhwani Music] Track ended in guild {guild_id} after {elapsed:.2f}s "
+                                f"(track='{track_title}', error={error!r})",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                             if error is not None:
                                 logger.exception(
-                                    "Dhwani voice playback error in guild %s: %r",
+                                    "Dhwani voice playback error in guild %s after %.2fs: %r",
                                     guild_id,
+                                    elapsed,
                                     error,
                                     exc_info=error if isinstance(error, BaseException) else None,
-                                )
-                                print(
-                                    f"[Dhwani Music] Playback error in guild {guild_id}: {error}",
-                                    file=sys.stderr,
-                                    flush=True,
                                 )
                             fut = asyncio.run_coroutine_threadsafe(
                                 self._on_track_finished(guild_id, had_error=error is not None),
@@ -1388,6 +1461,118 @@ class MusicCog(commands.Cog, name="Music"):
             ctx,
             "Stopped",
             "Stopped playback, cleared the queue, and disconnected.",
+        )
+
+    @commands.command(
+        name="vctest",
+        description="Temporary Bot-Owner diagnostic: log VC state and play a 3s 440Hz beep.",
+    )
+    @commands.is_owner()
+    @commands.guild_only()
+    async def vctest(self, ctx: commands.Context[DhwaniBot]) -> None:
+        """Temporary owner-only voice diagnostic command."""
+        vc = await self._ensure_voice(ctx)
+        if vc is None or ctx.guild is None:
+            return
+
+        opus_loaded = discord.opus.is_loaded()
+        vc_connected = vc.is_connected()
+        ffmpeg_path = shutil.which("ffmpeg")
+        diag_line = (
+            f"[Dhwani vctest] guild={ctx.guild.id} | "
+            f"discord.py={discord.__version__} | "
+            f"opus_loaded={opus_loaded} | "
+            f"vc_connected={vc_connected} | "
+            f"ffmpeg={ffmpeg_path}"
+        )
+        logger.info(diag_line)
+        print(diag_line, flush=True)
+
+        if ffmpeg_path is None:
+            await send_error(
+                ctx,
+                "FFmpeg Not Found",
+                "Cannot run `?vctest` because `ffmpeg` was not found in `PATH`.",
+            )
+            return
+
+        if vc.is_playing() or vc.is_paused():
+            await send_error(
+                ctx,
+                "Already Playing",
+                "Stop current playback (`?stop`) before running `?vctest`.",
+            )
+            return
+
+        try:
+            source = discord.FFmpegPCMAudio(
+                "sine=frequency=440:duration=3",
+                before_options="-f lavfi",
+                options="-vn",
+                stderr=sys.stderr,
+            )
+        except Exception as exc:
+            logger.exception("vctest FFmpegPCMAudio initialization failed.")
+            await send_error(
+                ctx,
+                "VC Test Failed",
+                f"Could not initialize FFmpeg sine source: {exc}",
+            )
+            return
+
+        guild_id = ctx.guild.id
+        started_at = time.monotonic()
+
+        def _after_beep(error: Exception | None) -> None:
+            elapsed = time.monotonic() - started_at
+            try:
+                if error is not None:
+                    logger.exception(
+                        "[Dhwani vctest] Beep finished in guild %s after %.2fs with error: %r",
+                        guild_id,
+                        elapsed,
+                        error,
+                        exc_info=error if isinstance(error, BaseException) else None,
+                    )
+                else:
+                    logger.info(
+                        "[Dhwani vctest] Beep finished cleanly in guild %s after %.2fs (error=None).",
+                        guild_id,
+                        elapsed,
+                    )
+                print(
+                    f"[Dhwani vctest] Beep finished in guild {guild_id} after {elapsed:.2f}s (error={error!r})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except Exception:
+                logger.exception("Unhandled error inside vctest after callback.")
+
+        try:
+            vc.play(source, after=_after_beep)
+        except Exception as exc:
+            logger.exception("vctest vc.play() failed in guild %s.", guild_id)
+            try:
+                source.cleanup()
+            except Exception:
+                pass
+            await send_error(
+                ctx,
+                "VC Test Play Failed",
+                f"`vc.play()` raised an error: {exc}",
+            )
+            return
+
+        await send_info(
+            ctx,
+            "VC Audio Test Started",
+            (
+                f"Playing a **3-second 440Hz beep** in {vc.channel.mention if vc.channel else 'VC'}.\n"
+                f"**discord.py:** `{discord.__version__}`\n"
+                f"**Opus loaded:** `{opus_loaded}`\n"
+                f"**VC connected:** `{vc_connected}`\n"
+                f"**FFmpeg:** `{ffmpeg_path}`"
+            ),
         )
 
 
