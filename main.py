@@ -23,6 +23,7 @@ INITIAL_EXTENSIONS: tuple[str, ...] = (
     "cogs.help",
     "cogs.roles",
     "cogs.vc",
+    "cogs.tempvoice",
     "cogs.chatmod",
     "cogs.music",
     "cogs.chat",

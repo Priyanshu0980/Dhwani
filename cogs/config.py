@@ -23,6 +23,7 @@ from utils.embeds import (
 from utils.permissions import (
     check_perk_role_safety,
     is_bot_admin,
+    is_management_member,
     is_owner_or_server_admin,
     validate_binded_hierarchy,
     validate_management_hierarchy,
@@ -986,6 +987,61 @@ class ConfigCog(commands.Cog, name="Config"):
             channel=channel,
             get_fn=self.bot.db.get_mod_log_channel_id,
             set_fn=self.bot.db.set_mod_log_channel_id,
+        )
+
+    @config_group.command(
+        name="tempvc",
+        description="Set an existing voice channel as the Join-to-Create TempVoice hub.",
+    )
+    @app_commands.describe(channel="Voice channel to use as the Join-to-Create hub.")
+    async def config_tempvc_channel(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        channel: discord.VoiceChannel | None = None,
+    ) -> None:
+        if ctx.guild is None or not isinstance(ctx.author, discord.Member):
+            await send_error(
+                ctx, "Server Only", "This command can only be used inside a server."
+            )
+            return
+        if not (
+            await is_management_member(self.bot, ctx.guild, ctx.author)
+            or await self.bot.db.is_bot_admin(ctx.guild.id, ctx.author.id)
+        ):
+            await send_error(
+                ctx,
+                "Permission Denied",
+                "You are not allowed to use this command.",
+            )
+            return
+
+        if channel is None:
+            cfg = await self.bot.db.get_tempvc_config(ctx.guild.id)
+            if cfg is None or cfg.creator_channel_id is None:
+                desc = (
+                    "TempVoice is not configured yet.\n"
+                    "Use `?config tempvc #voice-channel` or `?tempvc setup`."
+                )
+            else:
+                hub = ctx.guild.get_channel(cfg.creator_channel_id)
+                desc = (
+                    f"Current Join-to-Create hub: {hub.mention}"
+                    if hub
+                    else f"Configured Join-to-Create hub (`Deleted {cfg.creator_channel_id}`) no longer exists. Set a new one with `?config tempvc #voice-channel`."
+                )
+            await send_info(ctx, f"TempVoice Hub — {ctx.guild.name}", desc)
+            return
+
+        await self.bot.db.set_tempvc_config(
+            ctx.guild.id,
+            creator_channel_id=channel.id,
+            category_id=channel.category_id,
+        )
+        cat_label = channel.category.name if channel.category else "No Category"
+        await send_success(
+            ctx,
+            "TempVoice Hub Set",
+            f"Set {channel.mention} as the server's **Join-to-Create** hub (Category: **{cat_label}**).",
         )
 
     # ------------------------------------------------------------------

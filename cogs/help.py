@@ -85,6 +85,19 @@ HELP_MODULES: tuple[HelpModule, ...] = (
         ),
     ),
     HelpModule(
+        key="tempvoice",
+        emoji="🎙️",
+        label="TempVoice",
+        aliases=("tempvoice", "tempvc", "temp", "temp vc", "temp voice"),
+        commands_template=(
+            "`{p}tempvc setup` — Auto-create **Temp Voice** category & Join-to-Create hub\n"
+            "`{p}tempvc channel #vc` (`{p}config tempvc #vc`) — Set Join-to-Create hub\n"
+            "`{p}tempvc name <template>` • `{p}tempvc disable`\n"
+            "`/voice name|limit|privacy|trust|untrust|invite`\n"
+            "`/voice kick|region|block|unblock|claim|transfer|delete`"
+        ),
+    ),
+    HelpModule(
         key="music",
         emoji="🎵",
         label="Music",
@@ -279,7 +292,7 @@ class HelpCog(commands.Cog, name="Help"):
         description="Browse Dhwani's modules and commands.",
     )
     @app_commands.describe(
-        module_name="Optional module name (config, roles, chatmod, vc, music, ai, branding, utility)."
+        module_name="Optional module name (config, roles, chatmod, vc, tempvc, music, ai, branding, utility)."
     )
     async def help_cmd(
         self,

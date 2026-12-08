@@ -21,6 +21,9 @@ DEFAULT_PREFIX = "?"
 MAX_CUSTOM_PREFIXES = 2  # Plus permanent '?' = 3 total max.
 MAX_USER_MEMORY_FACTS = 8
 MAX_AFK_PINGS_PER_SESSION = 25
+DEFAULT_TEMPVC_NAME = "{user}'s VC"
+DEFAULT_TEMPVC_LIMIT = 0
+_UNSET = object()
 
 ID_ALPHABET = string.ascii_uppercase + string.digits
 ID_LENGTH = 5
@@ -181,6 +184,29 @@ class ChatHistoryRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class TempVcConfig:
+    """Per-guild Join-to-Create TempVoice configuration."""
+
+    guild_id: int
+    creator_channel_id: int | None = None
+    category_id: int | None = None
+    default_name: str = DEFAULT_TEMPVC_NAME
+    default_limit: int = DEFAULT_TEMPVC_LIMIT
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveTempVc:
+    """Active Temporary Voice Channel tracked for lifecycle and permissions."""
+
+    channel_id: int
+    guild_id: int
+    owner_id: int
+    waiting_channel_id: int | None = None
+    chat_enabled: bool = True
+    privacy_mode: str = "unlock"
+
+
+@dataclass(frozen=True, slots=True)
 class GuildSettings:
     """Snapshot of all persisted settings for a single Discord guild."""
 
@@ -213,6 +239,7 @@ class Database:
         self._prefix_cache: dict[int, list[str]] = {}
         self._branding_cache: dict[int, GuildBranding] = {}
         self._setup_complete_cache: dict[int, bool] = {}
+        self._active_tempvc_ids: set[int] = set()
 
     @property
     def conn(self) -> aiosqlite.Connection:
@@ -229,6 +256,7 @@ class Database:
         await self._create_tables()
         await self._run_migrations()
         await self.preload_branding_cache()
+        await self.preload_tempvc_cache()
         logger.info("Dhwani database ready at %s.", self.db_path)
 
     async def close(self) -> None:
@@ -239,6 +267,7 @@ class Database:
             self._prefix_cache.clear()
             self._branding_cache.clear()
             self._setup_complete_cache.clear()
+            self._active_tempvc_ids.clear()
             logger.info("Dhwani database connection closed.")
 
     async def _create_tables(self) -> None:
@@ -417,6 +446,28 @@ class Database:
                 ON cases (guild_id, target_id, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_cases_guild_actor
                 ON cases (guild_id, actor_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS tempvc_config (
+                guild_id           INTEGER PRIMARY KEY,
+                creator_channel_id INTEGER DEFAULT NULL,
+                category_id        INTEGER DEFAULT NULL,
+                default_name       TEXT NOT NULL DEFAULT '{user}''s VC',
+                default_limit      INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS active_tempvcs (
+                channel_id         INTEGER PRIMARY KEY,
+                guild_id           INTEGER NOT NULL,
+                owner_id           INTEGER NOT NULL,
+                waiting_channel_id INTEGER DEFAULT NULL,
+                chat_enabled       INTEGER NOT NULL DEFAULT 1,
+                privacy_mode       TEXT NOT NULL DEFAULT 'unlock'
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_active_tempvcs_guild
+                ON active_tempvcs (guild_id);
+            CREATE INDEX IF NOT EXISTS idx_active_tempvcs_waiting
+                ON active_tempvcs (waiting_channel_id);
 
             CREATE TABLE IF NOT EXISTS active_jails (
                 guild_id       INTEGER NOT NULL,
@@ -2069,6 +2120,323 @@ class Database:
             )
             for r in rows
         ]
+
+    # ------------------------------------------------------------------
+    # TempVoice Config & Active Channel State
+    # ------------------------------------------------------------------
+
+    async def ensure_tempvc_tables(self) -> None:
+        """Ensure TempVoice tables and indexes exist and warm the channel ID cache."""
+        await self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS tempvc_config (
+                guild_id           INTEGER PRIMARY KEY,
+                creator_channel_id INTEGER DEFAULT NULL,
+                category_id        INTEGER DEFAULT NULL,
+                default_name       TEXT NOT NULL DEFAULT '{user}''s VC',
+                default_limit      INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS active_tempvcs (
+                channel_id         INTEGER PRIMARY KEY,
+                guild_id           INTEGER NOT NULL,
+                owner_id           INTEGER NOT NULL,
+                waiting_channel_id INTEGER DEFAULT NULL,
+                chat_enabled       INTEGER NOT NULL DEFAULT 1,
+                privacy_mode       TEXT NOT NULL DEFAULT 'unlock'
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_active_tempvcs_guild
+                ON active_tempvcs (guild_id);
+            CREATE INDEX IF NOT EXISTS idx_active_tempvcs_waiting
+                ON active_tempvcs (waiting_channel_id);
+            """
+        )
+        await self.conn.commit()
+        await self.preload_tempvc_cache()
+
+    async def preload_tempvc_cache(self) -> None:
+        """Load all active main and waiting TempVoice channel IDs into memory."""
+        async with self.conn.execute(
+            "SELECT channel_id, waiting_channel_id FROM active_tempvcs"
+        ) as cursor:
+            rows = await cursor.fetchall()
+        ids: set[int] = set()
+        for cid, wid in rows:
+            ids.add(int(cid))
+            if wid is not None:
+                ids.add(int(wid))
+        self._active_tempvc_ids = ids
+
+    def is_tempvc_channel_cached(self, channel_id: int) -> bool:
+        """Synchronously check whether channel_id belongs to active_tempvcs."""
+        return channel_id in self._active_tempvc_ids
+
+    async def is_tempvc_channel(self, channel_id: int) -> bool:
+        """Check whether channel_id is an active TempVoice or linked waiting room."""
+        if channel_id in self._active_tempvc_ids:
+            return True
+        async with self.conn.execute(
+            "SELECT 1 FROM active_tempvcs WHERE channel_id = ? OR waiting_channel_id = ? LIMIT 1",
+            (channel_id, channel_id),
+        ) as cursor:
+            found = (await cursor.fetchone()) is not None
+        if found:
+            self._active_tempvc_ids.add(channel_id)
+        return found
+
+    async def get_tempvc_config(self, guild_id: int) -> TempVcConfig | None:
+        async with self.conn.execute(
+            """
+            SELECT guild_id, creator_channel_id, category_id, default_name, default_limit
+            FROM tempvc_config
+            WHERE guild_id = ?
+            """,
+            (guild_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        return TempVcConfig(
+            guild_id=int(row[0]),
+            creator_channel_id=int(row[1]) if row[1] is not None else None,
+            category_id=int(row[2]) if row[2] is not None else None,
+            default_name=str(row[3]) if row[3] else DEFAULT_TEMPVC_NAME,
+            default_limit=int(row[4]) if row[4] is not None else DEFAULT_TEMPVC_LIMIT,
+        )
+
+    async def set_tempvc_config(
+        self,
+        guild_id: int,
+        *,
+        creator_channel_id: int | None | object = _UNSET,
+        category_id: int | None | object = _UNSET,
+        default_name: str | None = None,
+        default_limit: int | None = None,
+    ) -> TempVcConfig:
+        existing = await self.get_tempvc_config(guild_id)
+        resolved_creator = (
+            existing.creator_channel_id if existing else None
+        ) if creator_channel_id is _UNSET else creator_channel_id
+        resolved_category = (
+            existing.category_id if existing else None
+        ) if category_id is _UNSET else category_id
+        resolved_name = (
+            default_name
+            if default_name is not None
+            else (existing.default_name if existing else DEFAULT_TEMPVC_NAME)
+        )
+        resolved_limit = (
+            default_limit
+            if default_limit is not None
+            else (existing.default_limit if existing else DEFAULT_TEMPVC_LIMIT)
+        )
+        await self.conn.execute(
+            """
+            INSERT INTO tempvc_config (guild_id, creator_channel_id, category_id, default_name, default_limit)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                creator_channel_id = excluded.creator_channel_id,
+                category_id        = excluded.category_id,
+                default_name       = excluded.default_name,
+                default_limit      = excluded.default_limit
+            """,
+            (
+                guild_id,
+                resolved_creator,
+                resolved_category,
+                resolved_name,
+                resolved_limit,
+            ),
+        )
+        await self.conn.commit()
+        return TempVcConfig(
+            guild_id=guild_id,
+            creator_channel_id=int(resolved_creator) if resolved_creator is not None else None,  # type: ignore[arg-type]
+            category_id=int(resolved_category) if resolved_category is not None else None,  # type: ignore[arg-type]
+            default_name=resolved_name,
+            default_limit=resolved_limit,
+        )
+
+    async def disable_tempvc(self, guild_id: int) -> bool:
+        existing = await self.get_tempvc_config(guild_id)
+        if existing is None or existing.creator_channel_id is None:
+            return False
+        await self.conn.execute(
+            "UPDATE tempvc_config SET creator_channel_id = NULL WHERE guild_id = ?",
+            (guild_id,),
+        )
+        await self.conn.commit()
+        return True
+
+    @staticmethod
+    def _row_to_active_tempvc(row: tuple) -> ActiveTempVc:
+        return ActiveTempVc(
+            channel_id=int(row[0]),
+            guild_id=int(row[1]),
+            owner_id=int(row[2]),
+            waiting_channel_id=int(row[3]) if row[3] is not None else None,
+            chat_enabled=bool(row[4]),
+            privacy_mode=str(row[5] or "unlock"),
+        )
+
+    async def get_active_tempvc(self, channel_id: int) -> ActiveTempVc | None:
+        async with self.conn.execute(
+            """
+            SELECT channel_id, guild_id, owner_id, waiting_channel_id, chat_enabled, privacy_mode
+            FROM active_tempvcs
+            WHERE channel_id = ?
+            """,
+            (channel_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return self._row_to_active_tempvc(row) if row else None
+
+    async def get_active_tempvc_by_waiting(self, waiting_channel_id: int) -> ActiveTempVc | None:
+        async with self.conn.execute(
+            """
+            SELECT channel_id, guild_id, owner_id, waiting_channel_id, chat_enabled, privacy_mode
+            FROM active_tempvcs
+            WHERE waiting_channel_id = ?
+            """,
+            (waiting_channel_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return self._row_to_active_tempvc(row) if row else None
+
+    async def get_active_tempvc_by_channel_or_waiting(
+        self, channel_id: int
+    ) -> ActiveTempVc | None:
+        async with self.conn.execute(
+            """
+            SELECT channel_id, guild_id, owner_id, waiting_channel_id, chat_enabled, privacy_mode
+            FROM active_tempvcs
+            WHERE channel_id = ? OR waiting_channel_id = ?
+            LIMIT 1
+            """,
+            (channel_id, channel_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return self._row_to_active_tempvc(row) if row else None
+
+    async def get_guild_active_tempvcs(self, guild_id: int) -> list[ActiveTempVc]:
+        async with self.conn.execute(
+            """
+            SELECT channel_id, guild_id, owner_id, waiting_channel_id, chat_enabled, privacy_mode
+            FROM active_tempvcs
+            WHERE guild_id = ?
+            """,
+            (guild_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [self._row_to_active_tempvc(r) for r in rows]
+
+    async def get_all_active_tempvcs(self) -> list[ActiveTempVc]:
+        async with self.conn.execute(
+            """
+            SELECT channel_id, guild_id, owner_id, waiting_channel_id, chat_enabled, privacy_mode
+            FROM active_tempvcs
+            """
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [self._row_to_active_tempvc(r) for r in rows]
+
+    async def upsert_active_tempvc(
+        self,
+        *,
+        channel_id: int,
+        guild_id: int,
+        owner_id: int,
+        waiting_channel_id: int | None = None,
+        chat_enabled: bool = True,
+        privacy_mode: str = "unlock",
+    ) -> ActiveTempVc:
+        await self.conn.execute(
+            """
+            INSERT INTO active_tempvcs (
+                channel_id, guild_id, owner_id, waiting_channel_id, chat_enabled, privacy_mode
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(channel_id) DO UPDATE SET
+                guild_id           = excluded.guild_id,
+                owner_id           = excluded.owner_id,
+                waiting_channel_id = excluded.waiting_channel_id,
+                chat_enabled       = excluded.chat_enabled,
+                privacy_mode       = excluded.privacy_mode
+            """,
+            (
+                channel_id,
+                guild_id,
+                owner_id,
+                waiting_channel_id,
+                1 if chat_enabled else 0,
+                privacy_mode,
+            ),
+        )
+        await self.conn.commit()
+        await self.preload_tempvc_cache()
+        return ActiveTempVc(
+            channel_id=channel_id,
+            guild_id=guild_id,
+            owner_id=owner_id,
+            waiting_channel_id=waiting_channel_id,
+            chat_enabled=chat_enabled,
+            privacy_mode=privacy_mode,
+        )
+
+    async def update_active_tempvc(
+        self,
+        channel_id: int,
+        *,
+        owner_id: int | object = _UNSET,
+        waiting_channel_id: int | None | object = _UNSET,
+        chat_enabled: bool | object = _UNSET,
+        privacy_mode: str | object = _UNSET,
+    ) -> ActiveTempVc | None:
+        existing = await self.get_active_tempvc(channel_id)
+        if existing is None:
+            return None
+        new_owner = existing.owner_id if owner_id is _UNSET else int(owner_id)  # type: ignore[arg-type]
+        new_waiting = (
+            existing.waiting_channel_id
+            if waiting_channel_id is _UNSET
+            else waiting_channel_id
+        )
+        new_chat = existing.chat_enabled if chat_enabled is _UNSET else bool(chat_enabled)
+        new_privacy = (
+            existing.privacy_mode if privacy_mode is _UNSET else str(privacy_mode)
+        )
+        await self.conn.execute(
+            """
+            UPDATE active_tempvcs
+            SET owner_id = ?, waiting_channel_id = ?, chat_enabled = ?, privacy_mode = ?
+            WHERE channel_id = ?
+            """,
+            (
+                new_owner,
+                new_waiting,
+                1 if new_chat else 0,
+                new_privacy,
+                channel_id,
+            ),
+        )
+        await self.conn.commit()
+        await self.preload_tempvc_cache()
+        return ActiveTempVc(
+            channel_id=channel_id,
+            guild_id=existing.guild_id,
+            owner_id=new_owner,
+            waiting_channel_id=int(new_waiting) if new_waiting is not None else None,  # type: ignore[arg-type]
+            chat_enabled=new_chat,
+            privacy_mode=new_privacy,
+        )
+
+    async def delete_active_tempvc(self, channel_id: int) -> None:
+        await self.conn.execute(
+            "DELETE FROM active_tempvcs WHERE channel_id = ?",
+            (channel_id,),
+        )
+        await self.conn.commit()
+        await self.preload_tempvc_cache()
 
     # ------------------------------------------------------------------
     # Aggregate Snapshot

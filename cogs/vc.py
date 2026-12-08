@@ -34,7 +34,7 @@ from utils.permissions import (
 )
 
 if TYPE_CHECKING:
-    from database import VcHistoryRecord
+    from database import Database, VcHistoryRecord
     from main import DhwaniBot
 
 logger = logging.getLogger("dhwani.vc")
@@ -42,15 +42,35 @@ logger = logging.getLogger("dhwani.vc")
 VC_BOMB_DURATION_SECONDS = 300  # Fixed 5-minute duration
 VC_BOMB_INTERVAL_SECONDS = 10   # Move every 10 seconds
 
+_vc_db: Database | None = None
 
-def is_public_vc(channel: discord.VoiceChannel | discord.StageChannel) -> bool:
-    """Return True if @everyone can view+connect and no member has manage_channels=True."""
+
+def is_temp_vc(
+    channel: discord.VoiceChannel | discord.StageChannel,
+    *,
+    db: Database | None = None,
+) -> bool:
+    """Return True if channel is in active_tempvcs or grants a member manage_channels."""
+    resolved_db = db or _vc_db
+    if resolved_db is not None and resolved_db.is_tempvc_channel_cached(channel.id):
+        return True
+    for target, overwrite in channel.overwrites.items():
+        if isinstance(target, discord.Member) and overwrite.manage_channels is True:
+            return True
+    return False
+
+
+def is_public_vc(
+    channel: discord.VoiceChannel | discord.StageChannel,
+    *,
+    db: Database | None = None,
+) -> bool:
+    """Return True if @everyone can view+connect and channel is not a TempVoice channel."""
     perms = channel.permissions_for(channel.guild.default_role)
     if not (perms.view_channel and perms.connect):
         return False
-    for target, overwrite in channel.overwrites.items():
-        if isinstance(target, discord.Member) and overwrite.manage_channels is True:
-            return False
+    if is_temp_vc(channel, db=db):
+        return False
     return True
 
 
@@ -329,15 +349,21 @@ class VcCog(commands.Cog, name="VC"):
     """Voice Channel requests, moderation, persistent bans, vcdragme, vchistory, and vcbomb."""
 
     def __init__(self, bot: DhwaniBot) -> None:
+        global _vc_db
         self.bot = bot
+        _vc_db = bot.db
         # (guild_id, user_id) -> (end_time_epoch, task)
         self._active_bombs: dict[tuple[int, int], tuple[float, asyncio.Task[None]]] = {}
 
     async def cog_load(self) -> None:
+        global _vc_db
+        _vc_db = self.bot.db
         if not self.vc_expiry_loop.is_running():
             self.vc_expiry_loop.start()
 
     async def cog_unload(self) -> None:
+        global _vc_db
+        _vc_db = None
         if self.vc_expiry_loop.is_running():
             self.vc_expiry_loop.cancel()
         for _, task in list(self._active_bombs.values()):
@@ -543,7 +569,7 @@ class VcCog(commands.Cog, name="VC"):
             choices = [
                 ch
                 for ch in guild.voice_channels
-                if is_public_vc(ch) and ch.id != after.channel.id
+                if is_public_vc(ch, db=self.bot.db) and ch.id != after.channel.id
             ]
             if choices:
                 try:
@@ -565,7 +591,7 @@ class VcCog(commands.Cog, name="VC"):
         if ban_rec is not None:
             if ban_rec.expires_at is not None and ban_rec.expires_at <= now:
                 await self.bot.db.delete_vc_punishment(guild.id, member.id, "ban")
-            elif is_public_vc(after.channel) and guild.me.guild_permissions.move_members:
+            elif is_public_vc(after.channel, db=self.bot.db) and guild.me.guild_permissions.move_members:
                 try:
                     await member.move_to(
                         None, reason=f"VC banned: {ban_rec.reason}"
@@ -1292,7 +1318,7 @@ class VcCog(commands.Cog, name="VC"):
         if (
             member.voice is not None
             and member.voice.channel is not None
-            and is_public_vc(member.voice.channel)
+            and is_public_vc(member.voice.channel, db=self.bot.db)
         ):
             try:
                 await member.move_to(None, reason=f"vcban by {ctx.author}: {clean_reason}")
@@ -1518,7 +1544,7 @@ class VcCog(commands.Cog, name="VC"):
             return
 
         public_vcs = [
-            ch for ch in ctx.guild.voice_channels if is_public_vc(ch)
+            ch for ch in ctx.guild.voice_channels if is_public_vc(ch, db=self.bot.db)
         ]
         if len(public_vcs) < 2:
             await send_error(
@@ -1544,7 +1570,7 @@ class VcCog(commands.Cog, name="VC"):
                         choices = [
                             ch
                             for ch in guild.voice_channels
-                            if is_public_vc(ch) and ch.id != current_id
+                            if is_public_vc(ch, db=self.bot.db) and ch.id != current_id
                         ]
                         if choices:
                             try:
