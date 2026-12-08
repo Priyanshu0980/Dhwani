@@ -165,33 +165,41 @@ def _format_duration(seconds: int | None) -> str:
     return f"{minutes}:{secs:02d}"
 
 
-async def _send_now_playing_card(
-    channel: discord.abc.Messageable,
+def _format_track_card_content(
     track: Track,
+    *,
     loop_mode: Literal["off", "track", "queue"] = "off",
-) -> None:
+) -> tuple[str, str]:
+    """Format compact clickable title/artist body and duration footer for a music card."""
     title_line = (
         f"[{track.title}]({track.webpage_url})"
         if track.webpage_url
         else f"**{track.title}**"
     )
-    source_label = (
-        "Spotify (via YouTube)" if track.source == "Spotify" else "YouTube"
-    )
-    fields: list[tuple[str, str]] = []
+    body_lines = [title_line]
     if track.artist:
-        fields.append(("Artist", track.artist))
-    fields.append(("Duration", _format_duration(track.duration)))
-    fields.append(("Source", source_label))
+        body_lines.append(f"**Artist:** {track.artist}")
+
+    footer_parts = [f"Duration: {_format_duration(track.duration)}"]
     if loop_mode != "off":
-        fields.append(("Loop", _format_loop_label(loop_mode)))
+        footer_parts.append(f"Loop: {_format_loop_label(loop_mode)}")
+
+    return "\n".join(body_lines), " • ".join(footer_parts)
+
+
+async def _send_now_playing_card(
+    channel: discord.abc.Messageable,
+    track: Track,
+    loop_mode: Literal["off", "track", "queue"] = "off",
+) -> None:
+    description, footer = _format_track_card_content(track, loop_mode=loop_mode)
 
     await send_card(
         channel,
         title="Now Playing",
-        description=title_line,
+        description=description,
         color=COLOR_INFO,
-        fields=fields,
+        footer=footer,
         thumbnail_url=track.thumbnail,
     )
 
@@ -203,9 +211,6 @@ class MusicCog(commands.Cog, name="Music"):
         self.bot = bot
         self.states: dict[int, GuildMusicState] = {}
 
-        logging.getLogger("discord.player").setLevel(logging.DEBUG)
-        logging.getLogger("discord.voice_client").setLevel(logging.DEBUG)
-        logging.getLogger("discord.voice_state").setLevel(logging.DEBUG)
         self._check_ffmpeg_startup()
 
     async def cog_load(self) -> None:
@@ -1404,13 +1409,9 @@ class MusicCog(commands.Cog, name="Music"):
             state.current = None
             state.skipping = False
 
+        footer: str | None = None
         if len(added) == 1:
-            t = added[0]
-            msg = (
-                f"Queued **{t.title}**"
-                + (f" by *{t.artist}*" if t.artist else "")
-                + f" ({t.source})."
-            )
+            msg, footer = _format_track_card_content(added[0])
         else:
             msg = f"Added **{len(added)}** tracks to the queue."
 
@@ -1418,6 +1419,7 @@ class MusicCog(commands.Cog, name="Music"):
             ctx,
             "Starting Playback" if is_idle else "Added to Queue",
             msg,
+            footer=footer,
         )
 
         if is_idle:
@@ -1631,159 +1633,6 @@ class MusicCog(commands.Cog, name="Music"):
             ctx,
             "Stopped",
             "Stopped playback, cleared the queue, and disconnected.",
-        )
-
-    @commands.command(
-        name="vctest",
-        description="Temporary Bot-Owner diagnostic: log VC state and play a 3s 440Hz beep.",
-    )
-    @commands.is_owner()
-    @commands.guild_only()
-    async def vctest(self, ctx: commands.Context[DhwaniBot]) -> None:
-        """Temporary owner-only voice diagnostic command."""
-        vc = await self._ensure_voice(ctx)
-        if vc is None or ctx.guild is None:
-            return
-
-        logging.getLogger("discord.voice_state").setLevel(logging.DEBUG)
-        opus_loaded = discord.opus.is_loaded()
-        vc_connected = vc.is_connected()
-        ffmpeg_path = shutil.which("ffmpeg")
-        diag_line = (
-            f"[Dhwani vctest] guild={ctx.guild.id} | "
-            f"discord.py={discord.__version__} | "
-            f"opus_loaded={opus_loaded} | "
-            f"vc_connected={vc_connected} | "
-            f"ffmpeg={ffmpeg_path}"
-        )
-        logger.info(diag_line)
-        print(diag_line, flush=True)
-
-        if ffmpeg_path is None:
-            await send_error(
-                ctx,
-                "FFmpeg Not Found",
-                "Cannot run `?vctest` because `ffmpeg` was not found in `PATH`.",
-            )
-            return
-
-        if vc.is_playing() or vc.is_paused():
-            await send_error(
-                ctx,
-                "Already Playing",
-                "Stop current playback (`?stop`) before running `?vctest`.",
-            )
-            return
-
-        stderr_buf = io.BytesIO()
-        try:
-            source = discord.FFmpegPCMAudio(
-                "sine=frequency=440:duration=3",
-                before_options="-f lavfi",
-                options="-vn",
-                stderr=stderr_buf,
-            )
-        except Exception as exc:
-            logger.exception("vctest FFmpegPCMAudio initialization failed.")
-            await send_error(
-                ctx,
-                "VC Test Failed",
-                f"Could not initialize FFmpeg sine source: {exc}",
-            )
-            return
-
-        guild_id = ctx.guild.id
-        started_at = time.monotonic()
-
-        def _after_beep(error: Exception | None) -> None:
-            try:
-                self._log_ffmpeg_after(
-                    source=source,
-                    stderr_buf=stderr_buf,
-                    error=error,
-                    started_at=started_at,
-                    context_label=f"vctest guild={guild_id}",
-                )
-            except Exception:
-                logger.exception("Unhandled error inside vctest after callback.")
-
-        try:
-            vc.play(source, after=_after_beep)
-        except Exception as exc:
-            logger.exception("vctest vc.play() failed in guild %s.", guild_id)
-            try:
-                source.cleanup()
-            except Exception:
-                pass
-            await send_error(
-                ctx,
-                "VC Test Play Failed",
-                f"`vc.play()` raised an error: {exc}",
-            )
-            return
-
-        playing_immediate = vc.is_playing()
-        immediate_line = (
-            f"[Dhwani vctest] immediate vc.is_playing()={playing_immediate} | "
-            f"discord.py={discord.__version__} | opus_loaded={opus_loaded} | ffmpeg={ffmpeg_path}"
-        )
-        logger.info(immediate_line)
-        print(immediate_line, flush=True)
-
-        await asyncio.sleep(0.5)
-        playing_after_0_5s = vc.is_playing()
-        opus_loaded_after_play = discord.opus.is_loaded()
-        speak_perm = (
-            vc.channel.permissions_for(ctx.guild.me).speak
-            if vc.channel is not None
-            else None
-        )
-        me_voice = ctx.guild.me.voice
-        server_muted = me_voice.mute if me_voice is not None else None
-        server_suppressed = me_voice.suppress if me_voice is not None else None
-        vc_conn = getattr(vc, "_connection", None)
-        dave_protocol_version = getattr(vc_conn, "dave_protocol_version", None)
-        voice_endpoint = getattr(vc_conn, "endpoint", None)
-        voice_port = getattr(vc_conn, "voice_port", None)
-
-        handshake_line = (
-            f"[Dhwani vctest] after 0.5s vc.is_playing()={playing_after_0_5s} | "
-            f"opus_loaded_after_play={opus_loaded_after_play} | "
-            f"speak_permission={speak_perm} | "
-            f"server_muted={server_muted} | "
-            f"suppressed={server_suppressed} | "
-            f"dave_protocol_version={dave_protocol_version} | "
-            f"voice_endpoint={voice_endpoint} | "
-            f"voice_port={voice_port}"
-        )
-        logger.info(handshake_line)
-        print(handshake_line, flush=True)
-
-        await asyncio.sleep(0.5)
-        playing_after_1s = vc.is_playing()
-        after_1s_line = (
-            f"[Dhwani vctest] after 1s vc.is_playing()={playing_after_1s} | "
-            f"discord.py={discord.__version__} | opus_loaded={opus_loaded_after_play} | ffmpeg={ffmpeg_path}"
-        )
-        logger.info(after_1s_line)
-        print(after_1s_line, flush=True)
-
-        await send_info(
-            ctx,
-            "VC Audio Test Started",
-            (
-                f"Played **3-second 440Hz beep** in {vc.channel.mention if vc.channel else 'VC'}.\n"
-                f"**discord.py:** `{discord.__version__}`\n"
-                f"**Opus loaded:** `{opus_loaded}`\n"
-                f"**Opus loaded (after play):** `{opus_loaded_after_play}`\n"
-                f"**VC connected:** `{vc_connected}`\n"
-                f"**is_playing (immediate / 0.5s / 1s):** `{playing_immediate}` / `{playing_after_0_5s}` / `{playing_after_1s}`\n"
-                f"**Speak permission:** `{speak_perm}`\n"
-                f"**Server muted / suppressed:** `{server_muted}` / `{server_suppressed}`\n"
-                f"**DAVE protocol version:** `{dave_protocol_version}`\n"
-                f"**Voice endpoint & port:** `{voice_endpoint}` : `{voice_port}`\n"
-                f"**FFmpeg:** `{ffmpeg_path}`"
-            ),
         )
 
 
