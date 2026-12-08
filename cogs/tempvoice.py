@@ -54,6 +54,15 @@ def _no_mentions() -> discord.AllowedMentions:
     return discord.AllowedMentions.none()
 
 
+def _resolve_category(
+    guild: discord.Guild,
+    category_id: int | None,
+    fallback: discord.CategoryChannel | None = None,
+) -> discord.CategoryChannel | None:
+    raw_cat = guild.get_channel(category_id) if category_id else None
+    return raw_cat if isinstance(raw_cat, discord.CategoryChannel) else fallback
+
+
 def _format_tempvc_name(template: str, member: discord.Member, count: int) -> str:
     rendered = (
         template.replace("{user}", member.display_name)
@@ -1567,7 +1576,7 @@ class TempVoiceCog(commands.Cog, name="TempVoice"):
             return
 
         hub = ctx.guild.get_channel(cfg.creator_channel_id)
-        cat = ctx.guild.get_category(cfg.category_id) if cfg.category_id else None
+        cat = _resolve_category(ctx.guild, cfg.category_id)
         active = await self.bot.db.get_guild_active_tempvcs(ctx.guild.id)
         await send_info(
             ctx,
@@ -1928,11 +1937,7 @@ class TempVoiceCog(commands.Cog, name="TempVoice"):
             )
             return
 
-        category = (
-            guild.get_category(cfg.category_id)
-            if cfg.category_id is not None
-            else None
-        ) or creator_vc.category
+        category = _resolve_category(guild, cfg.category_id, creator_vc.category)
 
         overwrites: dict[discord.Role | discord.Member, discord.PermissionOverwrite] = (
             dict(category.overwrites)
