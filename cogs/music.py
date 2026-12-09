@@ -25,6 +25,11 @@ import yt_dlp
 from discord import app_commands
 from discord.ext import commands
 
+try:
+    import imageio_ffmpeg
+except ImportError:  # pragma: no cover - fallback only needed when system ffmpeg is missing
+    imageio_ffmpeg = None  # type: ignore[assignment]
+
 from utils.embeds import (
     COLOR_INFO,
     send_card,
@@ -73,6 +78,22 @@ SPOTIFY_USER_AGENT = (
 URL_RE = re.compile(r"^https?://", re.IGNORECASE)
 
 FFMPEG_OPTIONS = "-vn"
+
+
+def _resolve_ffmpeg_bin() -> str | None:
+    """Resolve the ffmpeg binary from system PATH or imageio-ffmpeg."""
+    path = shutil.which("ffmpeg")
+    if path:
+        return path
+    if imageio_ffmpeg is not None:
+        try:
+            return imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            logger.debug("imageio_ffmpeg failed to locate an ffmpeg executable.", exc_info=True)
+    return None
+
+
+FFMPEG_BIN: str | None = _resolve_ffmpeg_bin()
 
 YDL_OPTIONS: dict[str, Any] = {
     "format": "bestaudio/best",
@@ -218,12 +239,12 @@ class MusicCog(commands.Cog, name="Music"):
 
     @staticmethod
     def _check_ffmpeg_startup() -> str | None:
-        ffmpeg_path = shutil.which("ffmpeg")
+        ffmpeg_path = FFMPEG_BIN
         logger.info("Dhwani MusicCog initialized — ffmpeg path: %s", ffmpeg_path)
         print(f"[Dhwani Music] ffmpeg path: {ffmpeg_path}", flush=True)
         if ffmpeg_path is None:
             logger.error(
-                "FFmpeg executable was not found in PATH. Voice audio playback will fail until FFmpeg is installed."
+                "FFmpeg executable was not found in PATH or imageio-ffmpeg. Voice audio playback will fail until FFmpeg is available."
             )
         return ffmpeg_path
 
@@ -948,9 +969,9 @@ class MusicCog(commands.Cog, name="Music"):
             return
 
         state = self._get_state(guild_id)
-        if shutil.which("ffmpeg") is None:
+        if not FFMPEG_BIN:
             logger.error(
-                "Cannot play audio in guild %s: ffmpeg executable not found in PATH.",
+                "Cannot play audio in guild %s: ffmpeg executable not found in PATH or imageio-ffmpeg.",
                 guild_id,
             )
             state.current = None
@@ -1027,6 +1048,7 @@ class MusicCog(commands.Cog, name="Music"):
                             raise MusicError("yt-dlp subprocess failed to open stdout pipe.")
                         audio_source = discord.FFmpegPCMAudio(
                             ytdlp_proc.stdout,
+                            executable=FFMPEG_BIN,
                             pipe=True,
                             options=FFMPEG_OPTIONS,
                             stderr=stderr_buf,
