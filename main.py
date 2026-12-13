@@ -16,8 +16,9 @@ from utils.embeds import register_branding_db, send_error
 from utils.logging_hooks import register_logging_db
 
 BOT_NAME = "Dhwani"
+ENABLE_BRANDING = False
 
-INITIAL_EXTENSIONS: tuple[str, ...] = (
+_CORE_EXTENSIONS: tuple[str, ...] = (
     "cogs.setup",
     "cogs.config",
     "cogs.help",
@@ -29,7 +30,11 @@ INITIAL_EXTENSIONS: tuple[str, ...] = (
     "cogs.chat",
     "cogs.afk",
     "cogs.utility",
-    "cogs.branding",
+    "cogs.fun",
+)
+INITIAL_EXTENSIONS: tuple[str, ...] = (
+    *_CORE_EXTENSIONS,
+    *(("cogs.branding",) if ENABLE_BRANDING else ()),
 )
 
 logger = logging.getLogger("dhwani")

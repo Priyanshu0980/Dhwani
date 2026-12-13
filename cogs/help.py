@@ -11,6 +11,7 @@ from discord.ext import commands
 
 from database import DEFAULT_PREFIX
 from utils.embeds import error_embed, info_embed
+from utils.emojis import get_emoji
 
 if TYPE_CHECKING:
     from main import DhwaniBot
@@ -103,8 +104,10 @@ HELP_MODULES: tuple[HelpModule, ...] = (
         label="Music",
         aliases=("music", "song", "songs"),
         commands_template=(
-            "`{p}join` — Join your voice channel • `{p}247` — Toggle 24/7 mode\n"
-            "`{p}play <query/url>` • `{p}play sp <query>` • `{p}play yt <query>`\n"
+            "`{p}join` — Join your voice channel • `{p}247` — Session 24/7 mode\n"
+            "`{p}play <query/url>` — Play track or playlist (Spotify priority)\n"
+            "`{p}add <song> <pos>` • `{p}remove <pos>` • `{p}clear` — Queue control\n"
+            "`{p}autoplay` • `{p}filter <8d|lofi|slowmo|reset>`\n"
             "`{p}pause` • `{p}resume` • `{p}skip` • `{p}stop`\n"
             "`{p}loop [track|queue]` • `{p}shuffle` • `{p}queue`"
         ),
@@ -134,6 +137,17 @@ HELP_MODULES: tuple[HelpModule, ...] = (
         ),
     ),
     HelpModule(
+        key="fun",
+        emoji=get_emoji("mod_fun"),
+        label="Fun",
+        aliases=("fun", "gay", "lesbian", "pp"),
+        commands_template=(
+            "`{p}gay [@user]` — Check gaydar percentage (0–100%)\n"
+            "`{p}lesbian [@user]` — Check lesbian percentage (0–100%)\n"
+            "`{p}pp [@user]` — Measure pp size (0–12 inches)"
+        ),
+    ),
+    HelpModule(
         key="utility",
         emoji="🔧",
         label="Utility",
@@ -158,20 +172,49 @@ for _mod in HELP_MODULES:
         MODULE_ALIAS_MAP[_alias.lower()] = _mod.key
 
 
-def resolve_help_module_key(raw: str | None) -> str:
+def _default_include_branding() -> bool:
+    try:
+        from main import ENABLE_BRANDING
+        return bool(ENABLE_BRANDING)
+    except Exception:
+        return False
+
+
+def _active_modules(include_branding: bool | None = None) -> tuple[HelpModule, ...]:
+    show_branding = _default_include_branding() if include_branding is None else include_branding
+    if show_branding:
+        return HELP_MODULES
+    return tuple(m for m in HELP_MODULES if m.key != "branding")
+
+
+def resolve_help_module_key(
+    raw: str | None,
+    *,
+    include_branding: bool | None = None,
+) -> str:
     """Resolve user-supplied module name/shortcut to a module key, or 'overview'."""
     if not raw:
         return "overview"
     cleaned = " ".join(raw.strip().lower().split())
     if not cleaned:
         return "overview"
-    return MODULE_ALIAS_MAP.get(cleaned, "overview")
+    resolved = MODULE_ALIAS_MAP.get(cleaned, "overview")
+    if resolved == "branding" and not (
+        _default_include_branding() if include_branding is None else include_branding
+    ):
+        return "overview"
+    return resolved
 
 
 class HelpModuleSelect(discord.ui.Select):
     """Sleek dropdown selector with only label and emoji per option."""
 
-    def __init__(self, current_key: str = "overview") -> None:
+    def __init__(
+        self,
+        current_key: str = "overview",
+        *,
+        modules: tuple[HelpModule, ...] = HELP_MODULES,
+    ) -> None:
         options = [
             discord.SelectOption(
                 label="Overview",
@@ -180,7 +223,7 @@ class HelpModuleSelect(discord.ui.Select):
                 default=(current_key == "overview"),
             )
         ]
-        for mod in HELP_MODULES:
+        for mod in modules:
             options.append(
                 discord.SelectOption(
                     label=mod.label,
@@ -236,6 +279,7 @@ class HelpView(discord.ui.View):
         primary_prefix: str,
         all_prefixes: list[str],
         selected_key: str = "overview",
+        include_branding: bool | None = None,
     ) -> None:
         super().__init__(timeout=60)
         self.invoker_id = invoker_id
@@ -243,13 +287,15 @@ class HelpView(discord.ui.View):
         self.server_label = server_label
         self.primary_prefix = primary_prefix
         self.all_prefixes = all_prefixes
-        self.selected_key = selected_key if selected_key in MODULES_BY_KEY else "overview"
+        self.modules = _active_modules(include_branding)
+        active_keys = {m.key for m in self.modules}
+        self.selected_key = selected_key if selected_key in active_keys else "overview"
         self.message: discord.Message | None = None
-        self.add_item(HelpModuleSelect(self.selected_key))
+        self.add_item(HelpModuleSelect(self.selected_key, modules=self.modules))
 
     def build_embed(self) -> discord.Embed:
         if self.selected_key == "overview":
-            lines = [f"{m.emoji} **{m.label}**" for m in HELP_MODULES]
+            lines = [f"{m.emoji} **{m.label}**" for m in self.modules]
             return info_embed(
                 f"Dhwani Help — {self.server_label}",
                 (
@@ -292,7 +338,7 @@ class HelpCog(commands.Cog, name="Help"):
         description="Browse Dhwani's modules and commands.",
     )
     @app_commands.describe(
-        module_name="Optional module name (config, roles, chatmod, vc, tempvc, music, ai, branding, utility)."
+        module_name="Optional module name (config, roles, chatmod, vc, tempvc, music, ai, fun, utility)."
     )
     async def help_cmd(
         self,
@@ -311,7 +357,10 @@ class HelpCog(commands.Cog, name="Help"):
             server_label = "Discord"
             guild_id = None
 
-        selected_key = resolve_help_module_key(module_name)
+        include_branding = self.bot.get_cog("Branding") is not None
+        selected_key = resolve_help_module_key(
+            module_name, include_branding=include_branding
+        )
         view = HelpView(
             invoker_id=ctx.author.id,
             guild_id=guild_id,
@@ -319,6 +368,7 @@ class HelpCog(commands.Cog, name="Help"):
             primary_prefix=primary,
             all_prefixes=prefixes,
             selected_key=selected_key,
+            include_branding=include_branding,
         )
         sent = await ctx.send(
             embed=view.build_embed(),

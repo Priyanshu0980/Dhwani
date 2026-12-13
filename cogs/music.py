@@ -17,7 +17,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import IO, TYPE_CHECKING, Any, Literal
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlparse
 
 import aiohttp
 import discord
@@ -38,6 +38,7 @@ from utils.embeds import (
     send_neutral,
     send_success,
 )
+from utils.emojis import get_emoji
 
 if TYPE_CHECKING:
     from main import DhwaniBot
@@ -76,8 +77,19 @@ SPOTIFY_USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 URL_RE = re.compile(r"^https?://", re.IGNORECASE)
+YOUTUBE_URL_RE = re.compile(
+    r"^https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/",
+    re.IGNORECASE,
+)
+SPOTIFY_ACCESS_TOKEN_RE = re.compile(r'"accessToken"\s*:\s*"([^"]+)"')
 
 FFMPEG_OPTIONS = "-vn"
+FILTER_OPTIONS: dict[str, str] = {
+    "8d": '-af "apulsator=hz=0.125"',
+    "lofi": '-af "asetrate=44100*0.92,aresample=44100,lowpass=f=3200,highpass=f=120"',
+    "slowmo": '-af "atempo=0.75"',
+}
+PLAYED_HISTORY_MAX = 30
 
 
 def _resolve_ffmpeg_bin() -> str | None:
@@ -138,6 +150,10 @@ class MusicError(RuntimeError):
     """Domain error for music resolution or playback issues."""
 
 
+class OutOfIndex(MusicError):
+    """Raised when a 1-based queue operation index is out of bounds."""
+
+
 @dataclass(slots=True)
 class Track:
     """Represents a single queued or playing audio track."""
@@ -151,6 +167,7 @@ class Track:
     artist: str | None = None
     duration: int | None = None
     thumbnail: str | None = None
+    is_autoplay: bool = False
 
 
 @dataclass(slots=True)
@@ -166,6 +183,117 @@ class GuildMusicState:
     skipping: bool = False
     loop_mode: Literal["off", "track", "queue"] = "off"
     ytdlp_proc: subprocess.Popen[bytes] | None = None
+    is_247: bool = False
+    autoplay: bool = False
+    active_filter: Literal["8d", "lofi", "slowmo"] | None = None
+    restarting_filter: bool = False
+    played_history: deque[str] = field(
+        default_factory=lambda: deque(maxlen=PLAYED_HISTORY_MAX)
+    )
+    playback_started_at: float | None = None
+    paused_at: float | None = None
+    paused_accumulated: float = 0.0
+    seek_offset_seconds: float = 0.0
+    current_speed: float = 1.0
+    play_generation: int = 0
+    consecutive_autoplay_errors: int = 0
+
+
+def _reset_session_flags(state: GuildMusicState) -> None:
+    """Reset session-only 24/7, autoplay, filter, and elapsed timers on disconnect."""
+    state.is_247 = False
+    state.autoplay = False
+    state.active_filter = None
+    state.restarting_filter = False
+    state.played_history.clear()
+    state.playback_started_at = None
+    state.paused_at = None
+    state.paused_accumulated = 0.0
+    state.seek_offset_seconds = 0.0
+    state.current_speed = 1.0
+    state.consecutive_autoplay_errors = 0
+
+
+def _get_elapsed_seconds(state: GuildMusicState) -> float:
+    """Compute current track playback position accounting for pauses and slowmo speed."""
+    if state.playback_started_at is None:
+        return max(0.0, state.seek_offset_seconds)
+    now = time.monotonic()
+    paused_extra = (now - state.paused_at) if state.paused_at is not None else 0.0
+    wall_played = max(
+        0.0,
+        (now - state.playback_started_at) - state.paused_accumulated - paused_extra,
+    )
+    elapsed = state.seek_offset_seconds + (wall_played * state.current_speed)
+    if state.current and state.current.duration and state.current.duration > 0:
+        elapsed = min(float(state.current.duration), elapsed)
+    return max(0.0, elapsed)
+
+
+def _extract_youtube_video_id(url: str | None) -> str | None:
+    if not url:
+        return None
+    parsed = urlparse(url)
+    host = (parsed.netloc or "").lower()
+    if "youtu.be" in host:
+        vid = parsed.path.strip("/").split("/")[0]
+        return vid or None
+    if "youtube.com" in host:
+        qs = parse_qs(parsed.query)
+        if "v" in qs and qs["v"]:
+            return qs["v"][0]
+        parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) >= 2 and parts[0] in {"shorts", "embed", "live"}:
+            return parts[1]
+    return None
+
+
+def _normalize_track_title(title: str) -> str:
+    return re.sub(r"\s+", " ", title.strip().lower())
+
+
+def _record_played_history(state: GuildMusicState, track: Track) -> None:
+    vid = _extract_youtube_video_id(track.webpage_url)
+    key = vid if vid else _normalize_track_title(track.title)
+    if key and (not state.played_history or state.played_history[-1] != key):
+        state.played_history.append(key)
+
+
+def _insert_at_queue_index(
+    queue: deque[Track], index: int, tracks: list[Track]
+) -> None:
+    """Insert track(s) at 1-based queue position, raising OutOfIndex on bounds error."""
+    if not queue:
+        raise OutOfIndex("The queue is empty. Use `?play` to add tracks first.")
+    if index < 1 or index > len(queue):
+        raise OutOfIndex(
+            f"Index `{index}` is out of bounds. Choose a position between `1` and `{len(queue)}`."
+        )
+    try:
+        for offset, item in enumerate(tracks):
+            queue.insert((index - 1) + offset, item)
+    except IndexError as exc:
+        raise OutOfIndex(
+            f"Index `{index}` is out of bounds for queue size `{len(queue)}`."
+        ) from exc
+
+
+def _remove_from_queue_index(queue: deque[Track], index: int) -> Track:
+    """Remove and return a track at 1-based queue position, raising OutOfIndex on bounds error."""
+    if not queue:
+        raise OutOfIndex("The queue is empty — there are no tracks to remove.")
+    if index < 1 or index > len(queue):
+        raise OutOfIndex(
+            f"Index `{index}` is out of bounds. Choose a position between `1` and `{len(queue)}`."
+        )
+    try:
+        target = queue[index - 1]
+        del queue[index - 1]
+        return target
+    except IndexError as exc:
+        raise OutOfIndex(
+            f"Index `{index}` is out of bounds for queue size `{len(queue)}`."
+        ) from exc
 
 
 def _format_loop_label(loop_mode: Literal["off", "track", "queue"]) -> str:
@@ -201,7 +329,11 @@ def _format_track_card_content(
     if track.artist:
         body_lines.append(f"**Artist:** {track.artist}")
 
-    footer_parts = [f"Duration: {_format_duration(track.duration)}"]
+    footer_parts = (
+        [f"Autoplay • {_format_duration(track.duration)}"]
+        if track.is_autoplay
+        else [f"Duration: {_format_duration(track.duration)}"]
+    )
     if loop_mode != "off":
         footer_parts.append(f"Loop: {_format_loop_label(loop_mode)}")
 
@@ -222,15 +354,18 @@ async def _send_now_playing_card(
         color=COLOR_INFO,
         footer=footer,
         thumbnail_url=track.thumbnail,
+        allowed_mentions=discord.AllowedMentions.none(),
     )
 
 
 class MusicCog(commands.Cog, name="Music"):
-    """Multi-server voice-channel music player supporting YouTube, Spotify, ?join, and ?247."""
+    """Multi-server voice-channel music player with YouTube, Spotify priority, filters, and autoplay."""
 
     def __init__(self, bot: DhwaniBot) -> None:
         self.bot = bot
         self.states: dict[int, GuildMusicState] = {}
+        self._spotify_token: str | None = None
+        self._spotify_token_expires_at: float = 0.0
 
         self._check_ffmpeg_startup()
 
@@ -289,7 +424,7 @@ class MusicCog(commands.Cog, name="Music"):
         state = self._get_state(guild_id)
         self._cancel_inactivity_timer(state)
 
-        if await self.bot.db.is_247_enabled(guild_id):
+        if state.is_247:
             return
 
         timeout = INACTIVITY_TIMEOUT_SECONDS
@@ -300,7 +435,7 @@ class MusicCog(commands.Cog, name="Music"):
             except asyncio.CancelledError:
                 return
 
-            if await self.bot.db.is_247_enabled(guild_id):
+            if state.is_247:
                 return
 
             guild = self.bot.get_guild(guild_id)
@@ -315,6 +450,7 @@ class MusicCog(commands.Cog, name="Music"):
                 state.stopping = True
                 state.queue.clear()
                 state.current = None
+                _reset_session_flags(state)
                 if isinstance(vc, discord.VoiceClient) and (vc.is_playing() or vc.is_paused()):
                     vc.stop()
                 self._terminate_ytdlp_process(state.ytdlp_proc, state=state)
@@ -431,6 +567,7 @@ class MusicCog(commands.Cog, name="Music"):
             artist=track.artist or info.get("uploader") or info.get("channel"),
             duration=track.duration or info.get("duration"),
             thumbnail=track.thumbnail or self._extract_entry_thumbnail(info),
+            is_autoplay=track.is_autoplay,
         )
 
     @staticmethod
@@ -801,6 +938,163 @@ class MusicCog(commands.Cog, name="Music"):
             )
         ]
 
+    @staticmethod
+    def _parse_spotify_search_payload(
+        data: dict[str, Any], requester: discord.abc.User
+    ) -> Track | None:
+        items = (data.get("tracks") or {}).get("items") or []
+        if not items or not isinstance(items[0], dict):
+            return None
+        top = items[0]
+        title = str(top.get("name") or "").strip()
+        if not title:
+            return None
+        artists_raw = top.get("artists") or []
+        artist_names = [
+            str(a.get("name")).strip()
+            for a in artists_raw
+            if isinstance(a, dict) and a.get("name")
+        ]
+        primary_artist = artist_names[0] if artist_names else ""
+        artist_display = ", ".join(artist_names) or None
+        dur_ms = top.get("duration_ms") or 0
+        duration = (
+            int(dur_ms // 1000)
+            if isinstance(dur_ms, (int, float)) and dur_ms > 0
+            else None
+        )
+        album_images = (top.get("album") or {}).get("images") or []
+        thumbnail = (
+            str(album_images[0].get("url"))
+            if album_images
+            and isinstance(album_images[0], dict)
+            and album_images[0].get("url")
+            else None
+        )
+        yt_query = f"{title} {primary_artist} audio".strip()
+        return Track(
+            title=title,
+            search_query=yt_query,
+            requester_id=requester.id,
+            requester_name=requester.display_name,
+            source="Spotify",
+            artist=artist_display,
+            duration=duration,
+            thumbnail=thumbnail,
+        )
+
+    async def _get_spotify_anon_token(
+        self, session: aiohttp.ClientSession
+    ) -> str | None:
+        now = time.time()
+        if self._spotify_token and now < (self._spotify_token_expires_at - 30):
+            return self._spotify_token
+
+        embed_url = "https://open.spotify.com/embed/track/4cOdK2wGLETKBW3PvgPWqT"
+        headers = {
+            "User-Agent": SPOTIFY_USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+        }
+        try:
+            async with session.get(embed_url, headers=headers) as resp:
+                if resp.status != 200:
+                    return None
+                html = await resp.text()
+        except Exception:
+            return None
+
+        token: str | None = None
+        expires_at = now + 1800.0
+        nd_match = NEXT_DATA_RE.search(html)
+        if nd_match:
+            try:
+                payload = json.loads(nd_match.group(1))
+                sess = (
+                    payload.get("props", {})
+                    .get("pageProps", {})
+                    .get("state", {})
+                    .get("settings", {})
+                    .get("session", {})
+                )
+                if isinstance(sess, dict) and sess.get("accessToken"):
+                    token = str(sess["accessToken"])
+                    exp_ms = sess.get("accessTokenExpirationTimestampMs")
+                    if isinstance(exp_ms, (int, float)) and exp_ms > 0:
+                        expires_at = float(exp_ms) / 1000.0
+            except (ValueError, TypeError):
+                token = None
+
+        if not token:
+            tok_match = SPOTIFY_ACCESS_TOKEN_RE.search(html)
+            if tok_match:
+                token = tok_match.group(1)
+
+        if token:
+            self._spotify_token = token
+            self._spotify_token_expires_at = expires_at
+        return token
+
+    async def _search_spotify_plain(
+        self, query: str, requester: discord.abc.User
+    ) -> Track | None:
+        """Attempt Spotify search first for plain text queries using anonymous embed token."""
+        timeout = aiohttp.ClientTimeout(total=6)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                for attempt in range(2):
+                    token = await self._get_spotify_anon_token(session)
+                    if not token:
+                        return None
+                    search_url = (
+                        f"https://api.spotify.com/v1/search?q={quote(query)}&type=track&limit=1"
+                    )
+                    headers = {
+                        "User-Agent": SPOTIFY_USER_AGENT,
+                        "Authorization": f"Bearer {token}",
+                    }
+                    async with session.get(search_url, headers=headers) as resp:
+                        if resp.status == 401 and attempt == 0:
+                            self._spotify_token = None
+                            self._spotify_token_expires_at = 0.0
+                            continue
+                        if resp.status != 200:
+                            return None
+                        data = await resp.json(content_type=None)
+                    if isinstance(data, dict):
+                        return self._parse_spotify_search_payload(data, requester)
+                    return None
+        except Exception:
+            logger.debug("Spotify plain-text priority lookup failed; falling back to YouTube.", exc_info=True)
+        return None
+
+    async def _resolve_unified_tracks(
+        self, query: str, requester: discord.abc.User
+    ) -> list[Track]:
+        """Auto-detect Spotify URL, YouTube URL, or plain text (Spotify priority -> YouTube fallback)."""
+        clean_query = query.strip()
+        if not clean_query:
+            raise MusicError("Provide a song name or URL.")
+
+        spotify_match = SPOTIFY_URL_RE.search(clean_query)
+        short_match = SPOTIFY_SHORT_URL_RE.search(clean_query)
+        if spotify_match:
+            kind = spotify_match.group(1) or spotify_match.group(3)
+            item_id = spotify_match.group(2) or spotify_match.group(4)
+            return await self._resolve_spotify_tracks(kind, item_id, requester)
+        if short_match:
+            return await self._resolve_spotify_tracks(
+                None, None, requester, short_url=short_match.group(0)
+            )
+
+        if YOUTUBE_URL_RE.match(clean_query) or URL_RE.match(clean_query):
+            return await self._resolve_youtube_tracks(clean_query, requester)
+
+        sp_track = await self._search_spotify_plain(clean_query, requester)
+        if sp_track is not None:
+            return [sp_track]
+
+        return await self._resolve_youtube_tracks(clean_query, requester)
+
     async def _ensure_voice(
         self, ctx: commands.Context[DhwaniBot]
     ) -> discord.VoiceClient | None:
@@ -878,9 +1172,12 @@ class MusicCog(commands.Cog, name="Music"):
         ytdlp_stderr_buf: io.BytesIO | None = None,
         ytdlp_stderr_thread: threading.Thread | None = None,
         state: GuildMusicState | None = None,
+        intentional_override: bool = False,
     ) -> float:
         elapsed = time.monotonic() - started_at
-        intentional_stop = bool(state and (state.skipping or state.stopping))
+        intentional_stop = intentional_override or bool(
+            state and (state.skipping or state.stopping or state.restarting_filter)
+        )
         proc = getattr(source, "_process", None)
         returncode: int | None = None
         extra_stderr = b""
@@ -963,7 +1260,284 @@ class MusicCog(commands.Cog, name="Music"):
         print(summary, file=sys.stderr, flush=True)
         return elapsed
 
-    async def _play_next(self, guild_id: int) -> None:
+    def _build_autoplay_candidate(
+        self,
+        entry: dict[str, Any],
+        *,
+        state: GuildMusicState,
+        seed_track: Track,
+    ) -> Track | None:
+        title = str(entry.get("title") or "").strip()
+        if not title:
+            return None
+        entry_url = self._extract_entry_webpage_url(entry)
+        if not entry_url:
+            return None
+        vid = _extract_youtube_video_id(entry_url) or (
+            str(entry.get("id")).strip() if entry.get("id") else None
+        )
+        norm_title = _normalize_track_title(title)
+        seed_vid = _extract_youtube_video_id(seed_track.webpage_url)
+        if (vid and vid == seed_vid) or norm_title == _normalize_track_title(seed_track.title):
+            return None
+        if (vid and vid in state.played_history) or norm_title in state.played_history:
+            return None
+        bot_uid = self.bot.user.id if self.bot.user else seed_track.requester_id
+        return Track(
+            title=title,
+            search_query=title,
+            requester_id=bot_uid,
+            requester_name="Autoplay",
+            source="YouTube",
+            webpage_url=entry_url,
+            artist=entry.get("uploader") or entry.get("channel"),
+            duration=entry.get("duration"),
+            thumbnail=self._extract_entry_thumbnail(entry),
+            is_autoplay=True,
+        )
+
+    async def _fetch_autoplay_track(
+        self, state: GuildMusicState, seed_track: Track
+    ) -> Track | None:
+        seed_vid = _extract_youtube_video_id(seed_track.webpage_url)
+        targets: list[str] = []
+        if seed_vid:
+            targets.append(f"https://www.youtube.com/watch?v={seed_vid}&list=RD{seed_vid}")
+        fallback_q = f"{seed_track.artist or ''} {seed_track.title} similar songs".strip()
+        targets.append(f"ytsearch6:{fallback_q}")
+
+        flat_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "ignoreerrors": True,
+            "extract_flat": True,
+            "skip_download": True,
+            "playlistend": 15,
+            "nocheckcertificate": True,
+        }
+
+        def _fetch(target_url: str) -> dict[str, Any] | None:
+            with yt_dlp.YoutubeDL(flat_opts) as ydl:
+                return ydl.extract_info(target_url, download=False)
+
+        for target in targets:
+            try:
+                info = await asyncio.wait_for(asyncio.to_thread(_fetch, target), timeout=15.0)
+            except Exception:
+                logger.debug("Autoplay candidate lookup failed for %s.", target, exc_info=True)
+                continue
+            if not isinstance(info, dict):
+                continue
+            entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)]
+            for entry in entries:
+                candidate = self._build_autoplay_candidate(
+                    entry, state=state, seed_track=seed_track
+                )
+                if candidate is not None:
+                    return candidate
+        return None
+
+    async def _start_track_playback(
+        self,
+        guild: discord.Guild,
+        vc: discord.VoiceClient,
+        state: GuildMusicState,
+        track: Track,
+        *,
+        seek_seconds: float = 0.0,
+        send_now_playing: bool = True,
+    ) -> bool:
+        """Spawn yt-dlp -> FFmpeg pipe (with optional seek + active filter) and start vc.play()."""
+        if not track.webpage_url:
+            await self._notify_text_channel_error(
+                guild,
+                state,
+                "Skipped Unplayable Track",
+                f"Could not play **{track.title}**: missing track URL.",
+            )
+            return False
+
+        if state.ytdlp_proc is not None:
+            self._terminate_ytdlp_process(state.ytdlp_proc, state=state)
+
+        before_opts = f"-ss {seek_seconds:.2f}" if seek_seconds > 0.05 else None
+        filter_flag = (
+            FILTER_OPTIONS.get(state.active_filter)
+            if state.active_filter is not None
+            else None
+        )
+        ff_opts = f"{FFMPEG_OPTIONS} {filter_flag}" if filter_flag else FFMPEG_OPTIONS
+
+        ytdlp_proc: subprocess.Popen[bytes] | None = None
+        ytdlp_stderr_buf: io.BytesIO | None = None
+        ytdlp_stderr_thread: threading.Thread | None = None
+        stderr_buf = io.BytesIO()
+        try:
+            (
+                ytdlp_proc,
+                ytdlp_stderr_buf,
+                ytdlp_stderr_thread,
+            ) = self._spawn_ytdlp_stream(track.webpage_url)
+            if ytdlp_proc.stdout is None:
+                raise MusicError("yt-dlp subprocess failed to open stdout pipe.")
+            audio_source = discord.FFmpegPCMAudio(
+                ytdlp_proc.stdout,
+                executable=FFMPEG_BIN,
+                pipe=True,
+                before_options=before_opts,
+                options=ff_opts,
+                stderr=stderr_buf,
+            )
+        except Exception as exc:
+            logger.exception(
+                "Dhwani yt-dlp/FFmpeg initialization failed for '%s' in guild %s.",
+                track.title,
+                guild.id,
+            )
+            self._terminate_ytdlp_process(
+                ytdlp_proc,
+                state=state,
+                stderr_thread=ytdlp_stderr_thread,
+                stderr_buf=ytdlp_stderr_buf,
+            )
+            state.current = None
+            await self._notify_text_channel_error(
+                guild,
+                state,
+                "Audio Playback Error",
+                f"FFmpeg could not start playback for **{track.title}**: {exc}",
+            )
+            return False
+
+        if not vc.is_connected():
+            logger.warning(
+                "VoiceClient disconnected right before vc.play() in guild %s.",
+                guild.id,
+            )
+            try:
+                audio_source.cleanup()
+            except Exception:
+                pass
+            self._terminate_ytdlp_process(
+                ytdlp_proc,
+                state=state,
+                stderr_thread=ytdlp_stderr_thread,
+                stderr_buf=ytdlp_stderr_buf,
+                ffmpeg_source=audio_source,
+            )
+            state.current = None
+            return False
+
+        self._cancel_inactivity_timer(state)
+        state.current = track
+        state.skipping = False
+        state.ytdlp_proc = ytdlp_proc
+        state.seek_offset_seconds = seek_seconds
+        state.playback_started_at = time.monotonic()
+        state.paused_at = None
+        state.paused_accumulated = 0.0
+        state.current_speed = 0.75 if state.active_filter == "slowmo" else 1.0
+        state.play_generation += 1
+        play_gen = state.play_generation
+        _record_played_history(state, track)
+
+        def _after_playback(
+            error: Exception | None,
+            src: discord.FFmpegPCMAudio = audio_source,
+            err_buf: io.BytesIO = stderr_buf,
+            yt_proc: subprocess.Popen[bytes] = ytdlp_proc,
+            yt_err_buf: io.BytesIO = ytdlp_stderr_buf,
+            yt_err_thread: threading.Thread = ytdlp_stderr_thread,
+            guild_state: GuildMusicState = state,
+            track_title: str = track.title,
+            play_start: float = state.playback_started_at,
+            generation: int = play_gen,
+        ) -> None:
+            try:
+                is_restarting = (
+                    guild_state.restarting_filter
+                    or generation != guild_state.play_generation
+                )
+                self._log_ffmpeg_after(
+                    source=src,
+                    stderr_buf=err_buf,
+                    error=error,
+                    started_at=play_start,
+                    context_label=f"guild={guild.id} track='{track_title}'",
+                    ytdlp_proc=yt_proc,
+                    ytdlp_stderr_buf=yt_err_buf,
+                    ytdlp_stderr_thread=yt_err_thread,
+                    state=guild_state,
+                    intentional_override=is_restarting,
+                )
+                if is_restarting:
+                    return
+                fut = asyncio.run_coroutine_threadsafe(
+                    self._on_track_finished(
+                        guild.id,
+                        had_error=error is not None,
+                        generation=generation,
+                    ),
+                    self.bot.loop,
+                )
+                fut.add_done_callback(self._log_future_exception)
+            except Exception:
+                logger.exception(
+                    "Unhandled exception inside _after_playback callback for guild %s.",
+                    guild.id,
+                )
+
+        try:
+            logger.info(
+                "Dhwani starting piped playback in guild %s: '%s' (filter=%s, seek=%.2fs)",
+                guild.id,
+                track.title,
+                state.active_filter or "none",
+                seek_seconds,
+            )
+            vc.play(audio_source, after=_after_playback)
+        except Exception as exc:
+            logger.exception(
+                "vc.play() failed for '%s' in guild %s.",
+                track.title,
+                guild.id,
+            )
+            state.current = None
+            state.skipping = False
+            state.playback_started_at = None
+            try:
+                audio_source.cleanup()
+            except Exception:
+                pass
+            self._terminate_ytdlp_process(
+                ytdlp_proc,
+                state=state,
+                stderr_thread=ytdlp_stderr_thread,
+                stderr_buf=ytdlp_stderr_buf,
+                ffmpeg_source=audio_source,
+            )
+            await self._notify_text_channel_error(
+                guild,
+                state,
+                "Audio Playback Error",
+                f"Failed to play **{track.title}**: {exc}",
+            )
+            return False
+
+        state.consecutive_autoplay_errors = 0
+        await self._sync_presence(track)
+        if send_now_playing and state.text_channel_id:
+            channel = guild.get_channel(state.text_channel_id)
+            if isinstance(channel, discord.abc.Messageable):
+                try:
+                    await _send_now_playing_card(channel, track, state.loop_mode)
+                except discord.HTTPException:
+                    pass
+        return True
+
+    async def _play_next(
+        self, guild_id: int, *, immediate_track: Track | None = None
+    ) -> None:
         guild = self.bot.get_guild(guild_id)
         if guild is None:
             return
@@ -983,6 +1557,7 @@ class MusicCog(commands.Cog, name="Music"):
             )
             return
 
+        pending_immediate = immediate_track
         try:
             async with state.lock:
                 vc = guild.voice_client
@@ -990,10 +1565,15 @@ class MusicCog(commands.Cog, name="Music"):
                     state.current = None
                     return
 
-                if state.stopping or vc.is_playing() or vc.is_paused():
+                if (
+                    state.stopping
+                    or state.restarting_filter
+                    or vc.is_playing()
+                    or vc.is_paused()
+                ):
                     return
 
-                while state.queue:
+                while state.queue or pending_immediate is not None:
                     vc = guild.voice_client
                     if not isinstance(vc, discord.VoiceClient) or not vc.is_connected():
                         logger.warning(
@@ -1003,9 +1583,13 @@ class MusicCog(commands.Cog, name="Music"):
                         state.current = None
                         return
 
-                    next_track = state.queue.popleft()
-                    if state.ytdlp_proc is not None:
-                        self._terminate_ytdlp_process(state.ytdlp_proc, state=state)
+                    if state.queue:
+                        next_track = state.queue.popleft()
+                        pending_immediate = None
+                    else:
+                        next_track = pending_immediate
+                        pending_immediate = None
+                    assert next_track is not None
 
                     try:
                         resolved_track = await self._resolve_playback_track(next_track)
@@ -1024,185 +1608,47 @@ class MusicCog(commands.Cog, name="Music"):
                         )
                         continue
 
-                    if not resolved_track.webpage_url:
-                        state.current = None
-                        await self._notify_text_channel_error(
-                            guild,
-                            state,
-                            "Skipped Unplayable Track",
-                            f"Could not play **{resolved_track.title}**: missing track URL.",
-                        )
-                        continue
-
-                    ytdlp_proc: subprocess.Popen[bytes] | None = None
-                    ytdlp_stderr_buf: io.BytesIO | None = None
-                    ytdlp_stderr_thread: threading.Thread | None = None
-                    stderr_buf = io.BytesIO()
-                    try:
-                        (
-                            ytdlp_proc,
-                            ytdlp_stderr_buf,
-                            ytdlp_stderr_thread,
-                        ) = self._spawn_ytdlp_stream(resolved_track.webpage_url)
-                        if ytdlp_proc.stdout is None:
-                            raise MusicError("yt-dlp subprocess failed to open stdout pipe.")
-                        audio_source = discord.FFmpegPCMAudio(
-                            ytdlp_proc.stdout,
-                            executable=FFMPEG_BIN,
-                            pipe=True,
-                            options=FFMPEG_OPTIONS,
-                            stderr=stderr_buf,
-                        )
-                    except Exception as exc:
-                        logger.exception(
-                            "Dhwani yt-dlp/FFmpeg initialization failed for '%s' in guild %s.",
-                            resolved_track.title,
-                            guild_id,
-                        )
-                        self._terminate_ytdlp_process(
-                            ytdlp_proc,
-                            state=state,
-                            stderr_thread=ytdlp_stderr_thread,
-                            stderr_buf=ytdlp_stderr_buf,
-                        )
-                        state.current = None
-                        await self._notify_text_channel_error(
-                            guild,
-                            state,
-                            "Audio Playback Error",
-                            f"FFmpeg could not start playback for **{resolved_track.title}**: {exc}",
-                        )
-                        continue
-
-                    vc = guild.voice_client
-                    if not isinstance(vc, discord.VoiceClient) or not vc.is_connected():
-                        logger.warning(
-                            "VoiceClient disconnected right before vc.play() in guild %s.",
-                            guild_id,
-                        )
-                        try:
-                            audio_source.cleanup()
-                        except Exception:
-                            pass
-                        self._terminate_ytdlp_process(
-                            ytdlp_proc,
-                            state=state,
-                            stderr_thread=ytdlp_stderr_thread,
-                            stderr_buf=ytdlp_stderr_buf,
-                            ffmpeg_source=audio_source,
-                        )
-                        state.current = None
+                    started = await self._start_track_playback(
+                        guild, vc, state, resolved_track
+                    )
+                    if started:
                         return
 
-                    self._cancel_inactivity_timer(state)
-                    state.current = resolved_track
-                    state.skipping = False
-                    state.ytdlp_proc = ytdlp_proc
-                    started_at = time.monotonic()
-
-                    def _after_playback(
-                        error: Exception | None,
-                        src: discord.FFmpegPCMAudio = audio_source,
-                        err_buf: io.BytesIO = stderr_buf,
-                        yt_proc: subprocess.Popen[bytes] = ytdlp_proc,
-                        yt_err_buf: io.BytesIO = ytdlp_stderr_buf,
-                        yt_err_thread: threading.Thread = ytdlp_stderr_thread,
-                        guild_state: GuildMusicState = state,
-                        track_title: str = resolved_track.title,
-                        play_start: float = started_at,
-                    ) -> None:
-                        try:
-                            self._log_ffmpeg_after(
-                                source=src,
-                                stderr_buf=err_buf,
-                                error=error,
-                                started_at=play_start,
-                                context_label=f"guild={guild_id} track='{track_title}'",
-                                ytdlp_proc=yt_proc,
-                                ytdlp_stderr_buf=yt_err_buf,
-                                ytdlp_stderr_thread=yt_err_thread,
-                                state=guild_state,
-                            )
-                            fut = asyncio.run_coroutine_threadsafe(
-                                self._on_track_finished(guild_id, had_error=error is not None),
-                                self.bot.loop,
-                            )
-                            fut.add_done_callback(self._log_future_exception)
-                        except Exception:
-                            logger.exception(
-                                "Unhandled exception inside _after_playback callback for guild %s.",
-                                guild_id,
-                            )
-
-                    try:
-                        logger.info(
-                            "Dhwani starting piped playback in guild %s: '%s' (source=%s)",
-                            guild_id,
-                            resolved_track.title,
-                            resolved_track.source,
-                        )
-                        vc.play(audio_source, after=_after_playback)
-                    except Exception as exc:
-                        logger.exception(
-                            "vc.play() failed for '%s' in guild %s.",
-                            resolved_track.title,
-                            guild_id,
-                        )
-                        state.current = None
-                        state.skipping = False
-                        try:
-                            audio_source.cleanup()
-                        except Exception:
-                            pass
-                        self._terminate_ytdlp_process(
-                            ytdlp_proc,
-                            state=state,
-                            stderr_thread=ytdlp_stderr_thread,
-                            stderr_buf=ytdlp_stderr_buf,
-                            ffmpeg_source=audio_source,
-                        )
-                        await self._notify_text_channel_error(
-                            guild,
-                            state,
-                            "Audio Playback Error",
-                            f"Failed to play **{resolved_track.title}**: {exc}",
-                        )
-                        continue
-
-                    await self._sync_presence(resolved_track)
-                    if state.text_channel_id:
-                        channel = guild.get_channel(state.text_channel_id)
-                        if isinstance(channel, discord.abc.Messageable):
-                            try:
-                                await _send_now_playing_card(
-                                    channel, resolved_track, state.loop_mode
-                                )
-                            except discord.HTTPException:
-                                pass
-                    return
-
                 state.current = None
+                state.playback_started_at = None
                 await self._sync_presence(None)
                 await self._schedule_inactivity_disconnect(guild_id)
         except Exception:
             logger.exception("Unhandled exception in _play_next for guild %s.", guild_id)
             state.current = None
             state.skipping = False
+            state.playback_started_at = None
             await self._sync_presence(None)
 
     async def _on_track_finished(
-        self, guild_id: int, *, had_error: bool = False
+        self,
+        guild_id: int,
+        *,
+        had_error: bool = False,
+        generation: int | None = None,
     ) -> None:
         state = self._get_state(guild_id)
+        autoplay_seed: Track | None = None
         async with state.lock:
-            if state.stopping:
-                state.skipping = False
-                state.current = None
+            if (
+                state.stopping
+                or state.restarting_filter
+                or (generation is not None and generation != state.play_generation)
+            ):
                 return
             finished_track = state.current
             was_skipped = state.skipping
             state.skipping = False
             state.current = None
+            state.playback_started_at = None
+            state.paused_at = None
+            state.paused_accumulated = 0.0
+            state.seek_offset_seconds = 0.0
 
             if finished_track is not None and not had_error:
                 if state.loop_mode == "track" and not was_skipped:
@@ -1210,7 +1656,27 @@ class MusicCog(commands.Cog, name="Music"):
                 elif state.loop_mode == "queue":
                     state.queue.append(finished_track)
 
-        await self._play_next(guild_id)
+            if (
+                finished_track is not None
+                and had_error
+                and finished_track.is_autoplay
+            ):
+                state.consecutive_autoplay_errors += 1
+
+            if (
+                not state.queue
+                and state.loop_mode == "off"
+                and state.autoplay
+                and finished_track is not None
+                and state.consecutive_autoplay_errors < 2
+            ):
+                autoplay_seed = finished_track
+
+        immediate_track: Track | None = None
+        if autoplay_seed is not None:
+            immediate_track = await self._fetch_autoplay_track(state, autoplay_seed)
+
+        await self._play_next(guild_id, immediate_track=immediate_track)
 
     @staticmethod
     def _log_future_exception(fut: Any) -> None:
@@ -1251,6 +1717,7 @@ class MusicCog(commands.Cog, name="Music"):
             self._cancel_inactivity_timer(state)
             state.queue.clear()
             state.current = None
+            _reset_session_flags(state)
             self._terminate_ytdlp_process(state.ytdlp_proc, state=state)
             await self._sync_presence(None)
             return
@@ -1269,6 +1736,7 @@ class MusicCog(commands.Cog, name="Music"):
             self._cancel_inactivity_timer(state)
             state.stopping = True
             state.queue.clear()
+            _reset_session_flags(state)
             self._terminate_ytdlp_process(state.ytdlp_proc, state=state)
             guild = self.bot.get_guild(guild_id)
             if guild and guild.voice_client:
@@ -1298,13 +1766,12 @@ class MusicCog(commands.Cog, name="Music"):
         if ctx.channel:
             state.text_channel_id = ctx.channel.id
 
-        is_247 = await self.bot.db.is_247_enabled(ctx.guild.id)
         if not vc.is_playing() and not vc.is_paused():
             await self._schedule_inactivity_disconnect(ctx.guild.id)
 
         suffix = (
-            "24/7 mode is **ON**, so Dhwani will stay connected."
-            if is_247
+            "24/7 mode is **ON** for this session, so Dhwani will stay connected."
+            if state.is_247
             else f"Dhwani will disconnect after **{INACTIVITY_TIMEOUT_SECONDS // 60} minutes** of inactivity."
         )
         await send_success(
@@ -1315,45 +1782,55 @@ class MusicCog(commands.Cog, name="Music"):
 
     @commands.hybrid_command(
         name="247",
-        description="Toggle 24/7 mode so Dhwani stays in voice indefinitely.",
+        description="Toggle session 24/7 mode so Dhwani stays in voice until disconnected.",
     )
     @commands.guild_only()
     async def toggle_247_cmd(self, ctx: commands.Context[DhwaniBot]) -> None:
-        """Toggle 24/7 stay-in-VC mode for this server."""
+        """Toggle session-only 24/7 stay-in-VC mode (open to everyone)."""
         if ctx.guild is None:
             return
-        enabled = await self.bot.db.toggle_247(ctx.guild.id)
         state = self._get_state(ctx.guild.id)
+        if ctx.channel:
+            state.text_channel_id = ctx.channel.id
 
-        if enabled:
+        vc = ctx.guild.voice_client
+        if (
+            (not isinstance(vc, discord.VoiceClient) or not vc.is_connected())
+            and isinstance(ctx.author, discord.Member)
+            and ctx.author.voice is not None
+            and ctx.author.voice.channel is not None
+        ):
+            vc = await self._ensure_voice(ctx)
+            if vc is None:
+                return
+
+        state.is_247 = not state.is_247
+        if state.is_247:
             self._cancel_inactivity_timer(state)
             await send_neutral(
                 ctx,
                 "24/7 Mode Enabled",
-                "Dhwani will now stay in the voice channel indefinitely (5-minute auto-disconnect disabled).",
+                "Session **24/7 mode** is **ON** — Dhwani will stay connected until disconnected or stopped.",
             )
         else:
-            vc = ctx.guild.voice_client
             if isinstance(vc, discord.VoiceClient) and vc.is_connected() and not vc.is_playing():
                 await self._schedule_inactivity_disconnect(ctx.guild.id)
             await send_neutral(
                 ctx,
                 "24/7 Mode Disabled",
-                f"5-minute inactivity auto-disconnect is back on for **{ctx.guild.name}**.",
+                f"Session **24/7 mode** is **OFF** — 5-minute inactivity auto-disconnect is active for **{ctx.guild.name}**.",
             )
 
     @commands.hybrid_command(
         name="play",
-        description="Play from YouTube or Spotify (supports URLs, 'sp <query>', 'yt <query>').",
+        description="Play a track or playlist from Spotify or YouTube (Spotify search priority).",
     )
     @commands.guild_only()
-    @app_commands.describe(
-        query="URL, search query, 'sp <query>' for Spotify search, or 'yt <query>' for YouTube."
-    )
+    @app_commands.describe(query="Song name, Spotify URL, or YouTube URL.")
     async def play(
         self, ctx: commands.Context[DhwaniBot], *, query: str
     ) -> None:
-        """Queue and play audio from YouTube or Spotify."""
+        """Queue and play audio using Spotify priority for text searches."""
         await ctx.defer()
         vc = await self._ensure_voice(ctx)
         if vc is None or ctx.guild is None:
@@ -1372,47 +1849,8 @@ class MusicCog(commands.Cog, name="Music"):
             )
             return
 
-        clean_query = query.strip()
-        lower_query = clean_query.lower()
-
         try:
-            spotify_match = SPOTIFY_URL_RE.search(clean_query)
-            short_match = SPOTIFY_SHORT_URL_RE.search(clean_query)
-            if spotify_match:
-                kind = spotify_match.group(1) or spotify_match.group(3)
-                item_id = spotify_match.group(2) or spotify_match.group(4)
-                tracks = await self._resolve_spotify_tracks(
-                    kind, item_id, ctx.author
-                )
-            elif short_match:
-                tracks = await self._resolve_spotify_tracks(
-                    None, None, ctx.author, short_url=short_match.group(0)
-                )
-            elif lower_query.startswith("sp "):
-                sp_query = clean_query[3:].strip()
-                if not sp_query:
-                    raise MusicError("Provide a Spotify link or song name after `sp `. ")
-                sp_url_match = SPOTIFY_URL_RE.search(sp_query)
-                sp_short_match = SPOTIFY_SHORT_URL_RE.search(sp_query)
-                if sp_url_match:
-                    kind = sp_url_match.group(1) or sp_url_match.group(3)
-                    item_id = sp_url_match.group(2) or sp_url_match.group(4)
-                    tracks = await self._resolve_spotify_tracks(
-                        kind, item_id, ctx.author
-                    )
-                elif sp_short_match:
-                    tracks = await self._resolve_spotify_tracks(
-                        None, None, ctx.author, short_url=sp_short_match.group(0)
-                    )
-                else:
-                    tracks = await self._resolve_youtube_tracks(sp_query, ctx.author)
-            elif lower_query.startswith("yt "):
-                yt_query = clean_query[3:].strip()
-                if not yt_query:
-                    raise MusicError("Provide a song name or URL after `yt `.")
-                tracks = await self._resolve_youtube_tracks(yt_query, ctx.author)
-            else:
-                tracks = await self._resolve_youtube_tracks(clean_query, ctx.author)
+            tracks = await self._resolve_unified_tracks(query, ctx.author)
         except MusicError as exc:
             await send_error(
                 ctx,
@@ -1460,6 +1898,9 @@ class MusicCog(commands.Cog, name="Music"):
             return
 
         vc.pause()
+        state = self._get_state(guild.id)
+        if state.paused_at is None:
+            state.paused_at = time.monotonic()
         await self._schedule_inactivity_disconnect(guild.id)
         await self._sync_presence(None)
         await send_neutral(ctx, "Paused", "Paused playback.")
@@ -1477,6 +1918,9 @@ class MusicCog(commands.Cog, name="Music"):
             return
 
         state = self._get_state(guild.id)
+        if state.paused_at is not None:
+            state.paused_accumulated += max(0.0, time.monotonic() - state.paused_at)
+            state.paused_at = None
         self._cancel_inactivity_timer(state)
         vc.resume()
         await self._sync_presence(state.current)
@@ -1644,6 +2088,7 @@ class MusicCog(commands.Cog, name="Music"):
             self._cancel_inactivity_timer(state)
             state.queue.clear()
             state.current = None
+            _reset_session_flags(state)
             if vc.is_playing() or vc.is_paused():
                 vc.stop()
             self._terminate_ytdlp_process(state.ytdlp_proc, state=state)
@@ -1656,6 +2101,278 @@ class MusicCog(commands.Cog, name="Music"):
             "Stopped",
             "Stopped playback, cleared the queue, and disconnected.",
         )
+
+    @commands.hybrid_command(
+        name="add",
+        description="Insert a song at a specific 1-based queue index (e.g. ?add Tum Hi Ho 2).",
+    )
+    @commands.guild_only()
+    @app_commands.describe(
+        song_and_index="Song query/URL followed by queue position (e.g. Tum Hi Ho 2)."
+    )
+    async def add_cmd(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        *,
+        song_and_index: str | None = None,
+    ) -> None:
+        """Resolve a track and insert it at a specific 1-based queue position."""
+        if ctx.guild is None:
+            return
+        if not song_and_index or not song_and_index.strip():
+            await send_error(
+                ctx,
+                "Invalid Usage",
+                "Provide a song and queue index, e.g. `?add Tum Hi Ho 2`.",
+            )
+            return
+
+        parts = song_and_index.strip().rsplit(None, 1)
+        if len(parts) != 2:
+            await send_error(
+                ctx,
+                "Invalid Usage",
+                "Provide both a song query and a trailing queue index, e.g. `?add Tum Hi Ho 2`.",
+            )
+            return
+
+        song_query = parts[0].strip()
+        try:
+            index = int(parts[1])
+        except ValueError:
+            await send_error(
+                ctx,
+                "Invalid Index",
+                f"`{parts[1]}` is not a valid queue index number.",
+            )
+            return
+
+        state = self._get_state(ctx.guild.id)
+        try:
+            if not state.queue:
+                raise OutOfIndex("The queue is empty. Use `?play` to add tracks first.")
+            if index < 1 or index > len(state.queue):
+                raise OutOfIndex(
+                    f"Index `{index}` is out of bounds. Valid range: `1` to `{len(state.queue)}`."
+                )
+        except OutOfIndex as exc:
+            await send_error(ctx, "OutOfIndex", str(exc))
+            return
+
+        remaining_slots = MAX_QUEUE_SIZE - len(state.queue)
+        if remaining_slots <= 0:
+            await send_error(
+                ctx,
+                "Queue Full",
+                f"The queue is full (max {MAX_QUEUE_SIZE} tracks).",
+            )
+            return
+
+        await ctx.defer()
+        try:
+            tracks = await self._resolve_unified_tracks(song_query, ctx.author)
+        except MusicError as exc:
+            await send_error(ctx, "Could Not Load Track", str(exc))
+            return
+
+        added = tracks[:remaining_slots]
+        try:
+            async with state.lock:
+                _insert_at_queue_index(state.queue, index, added)
+        except OutOfIndex as exc:
+            await send_error(ctx, "OutOfIndex", str(exc))
+            return
+
+        if len(added) == 1:
+            msg, footer = _format_track_card_content(added[0])
+            await send_success(
+                ctx,
+                f"Inserted at Position #{index}",
+                msg,
+                footer=footer,
+            )
+        else:
+            await send_success(
+                ctx,
+                f"Inserted at Position #{index}",
+                f"Inserted **{len(added)}** tracks starting at position `#{index}`.",
+            )
+
+    @commands.hybrid_command(
+        name="remove",
+        description="Remove the track at a 1-based queue index.",
+    )
+    @commands.guild_only()
+    @app_commands.describe(index="1-based position of the track to remove.")
+    async def remove_cmd(
+        self, ctx: commands.Context[DhwaniBot], index: int
+    ) -> None:
+        """Remove a queued track by its 1-based index."""
+        if ctx.guild is None:
+            return
+        state = self._get_state(ctx.guild.id)
+        try:
+            async with state.lock:
+                removed = _remove_from_queue_index(state.queue, index)
+        except OutOfIndex as exc:
+            await send_error(ctx, "OutOfIndex", str(exc))
+            return
+
+        msg, footer = _format_track_card_content(removed)
+        await send_success(
+            ctx,
+            f"Removed Track (#{index})",
+            msg,
+            footer=footer,
+        )
+
+    @commands.hybrid_command(
+        name="clear",
+        description="Clear all upcoming tracks in the queue without stopping the current song.",
+    )
+    @commands.guild_only()
+    async def clear_cmd(self, ctx: commands.Context[DhwaniBot]) -> None:
+        """Clear all upcoming tracks from the queue."""
+        if ctx.guild is None:
+            return
+        state = self._get_state(ctx.guild.id)
+        async with state.lock:
+            cleared = len(state.queue)
+            state.queue.clear()
+
+        icon = get_emoji("mus_clear", guild=ctx.guild)
+        if cleared == 0:
+            await send_neutral(
+                ctx,
+                f"{icon} Queue Already Empty",
+                "There are no upcoming tracks to clear.",
+            )
+            return
+        await send_success(
+            ctx,
+            f"{icon} Queue Cleared",
+            f"Cleared **{cleared}** upcoming track(s) from the queue.",
+        )
+
+    @commands.hybrid_command(
+        name="autoplay",
+        description="Toggle session autoplay to queue similar songs automatically.",
+    )
+    @commands.guild_only()
+    async def autoplay_cmd(self, ctx: commands.Context[DhwaniBot]) -> None:
+        """Toggle session autoplay for this guild."""
+        if ctx.guild is None:
+            return
+        state = self._get_state(ctx.guild.id)
+        state.autoplay = not state.autoplay
+        icon = get_emoji("mus_autoplay", guild=ctx.guild)
+        if state.autoplay:
+            await send_success(
+                ctx,
+                f"{icon} Autoplay Enabled",
+                "Dhwani will automatically play similar tracks once the queue finishes.",
+            )
+        else:
+            await send_neutral(
+                ctx,
+                f"{icon} Autoplay Disabled",
+                "Autoplay is now **OFF** for this session.",
+            )
+
+    @commands.hybrid_command(
+        name="filter",
+        description="Apply an audio filter (8d, lofi, slowmo, or reset).",
+    )
+    @commands.guild_only()
+    @app_commands.describe(mode="Filter mode: 8d, lofi, slowmo, or reset.")
+    @app_commands.choices(
+        mode=[
+            app_commands.Choice(name="8D Audio", value="8d"),
+            app_commands.Choice(name="Lofi", value="lofi"),
+            app_commands.Choice(name="Slowmo", value="slowmo"),
+            app_commands.Choice(name="Reset (Off)", value="reset"),
+        ]
+    )
+    async def filter_cmd(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        mode: str | None = None,
+    ) -> None:
+        """Set or reset real-time FFmpeg audio filters mid-song and across upcoming tracks."""
+        if ctx.guild is None:
+            return
+        state = self._get_state(ctx.guild.id)
+        icon = get_emoji("mus_filter", guild=ctx.guild)
+        clean_mode = (mode or "").strip().lower()
+        valid_modes = {"8d", "lofi", "slowmo", "reset"}
+        if clean_mode not in valid_modes:
+            current_label = state.active_filter or "None (normal)"
+            await send_info(
+                ctx,
+                f"{icon} Audio Filters",
+                (
+                    "Choose one of the available filter modes:\n"
+                    "• `8d` — Rotating 8D spatial audio\n"
+                    "• `lofi` — Warm low-pass lo-fi tone\n"
+                    "• `slowmo` — Relaxed 0.75x tempo\n"
+                    "• `reset` — Clear active filter"
+                ),
+                footer=f"Current Filter: {current_label}",
+            )
+            return
+
+        new_filter: Literal["8d", "lofi", "slowmo"] | None = (
+            None if clean_mode == "reset" else clean_mode  # type: ignore[assignment]
+        )
+
+        async with state.lock:
+            state.active_filter = new_filter
+            vc = ctx.guild.voice_client
+            if (
+                state.current is not None
+                and isinstance(vc, discord.VoiceClient)
+                and vc.is_connected()
+                and (vc.is_playing() or vc.is_paused())
+            ):
+                elapsed = _get_elapsed_seconds(state)
+                current_track = state.current
+                state.restarting_filter = True
+                try:
+                    vc.stop()
+                    self._terminate_ytdlp_process(
+                        state.ytdlp_proc, state=state, close_stdout=False
+                    )
+                    restarted = await self._start_track_playback(
+                        ctx.guild,
+                        vc,
+                        state,
+                        current_track,
+                        seek_seconds=elapsed,
+                        send_now_playing=False,
+                    )
+                finally:
+                    state.restarting_filter = False
+
+                if not restarted:
+                    await send_error(
+                        ctx,
+                        f"{icon} Filter Error",
+                        "Could not restart the active track with the new filter.",
+                    )
+                    return
+
+        if new_filter is None:
+            await send_neutral(
+                ctx,
+                f"{icon} Filter Reset",
+                "Cleared audio filter — playback is back to normal.",
+            )
+        else:
+            await send_success(
+                ctx,
+                f"{icon} Filter Applied ({new_filter})",
+                f"Active audio filter set to **{new_filter}** for current and upcoming tracks.",
+            )
 
 
 async def setup(bot: DhwaniBot) -> None:
