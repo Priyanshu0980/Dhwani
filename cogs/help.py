@@ -140,8 +140,10 @@ HELP_MODULES: tuple[HelpModule, ...] = (
         key="fun",
         emoji=get_emoji("mod_fun"),
         label="Fun",
-        aliases=("fun", "gay", "lesbian", "pp"),
+        aliases=("fun", "gay", "lesbian", "pp", "ship", "quote"),
         commands_template=(
+            "`{p}ship [@user]` — 16:9 compatibility card between two members\n"
+            "`{p}quote <message>` — Custom 16:9 quote graphic (reply supported)\n"
             "`{p}gay [@user]` — Check gaydar percentage (0–100%)\n"
             "`{p}lesbian [@user]` — Check lesbian percentage (0–100%)\n"
             "`{p}pp [@user]` — Measure pp size (0–12 inches)"

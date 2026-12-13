@@ -11,6 +11,8 @@ EMOJI_FALLBACKS: dict[str, str] = {
     "fun_gay": "🏳️‍🌈",
     "fun_lesbian": "💞",
     "fun_pp": "🍆",
+    "fun_ship": "💘",
+    "fun_quote": "💬",
     "ruler": "📏",
     "mod_fun": "🎉",
     "mus_autoplay": "♾️",
