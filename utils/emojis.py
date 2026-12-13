@@ -16,6 +16,11 @@ EMOJI_FALLBACKS: dict[str, str] = {
     "mus_autoplay": "♾️",
     "mus_filter": "🎛️",
     "mus_clear": "🧹",
+    "mus_loop_track": "🔂",
+    "mus_loop_queue": "🔁",
+    "mus_owner": "👑",
+    "mus_vote": "🗳️",
+    "mus_dc": "🔌",
 }
 
 

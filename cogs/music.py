@@ -39,6 +39,7 @@ from utils.embeds import (
     send_success,
 )
 from utils.emojis import get_emoji
+from utils.permissions import is_management_member
 
 if TYPE_CHECKING:
     from main import DhwaniBot
@@ -181,8 +182,11 @@ class GuildMusicState:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     stopping: bool = False
     skipping: bool = False
-    loop_mode: Literal["off", "track", "queue"] = "off"
+    loop_mode: Literal["track", "queue"] | None = None
     ytdlp_proc: subprocess.Popen[bytes] | None = None
+    session_owner_id: int | None = None
+    skip_votes: set[int] = field(default_factory=set)
+    prefetch_task: asyncio.Task[None] | None = None
     is_247: bool = False
     autoplay: bool = False
     active_filter: Literal["8d", "lofi", "slowmo"] | None = None
@@ -200,7 +204,13 @@ class GuildMusicState:
 
 
 def _reset_session_flags(state: GuildMusicState) -> None:
-    """Reset session-only 24/7, autoplay, filter, and elapsed timers on disconnect."""
+    """Reset session-only 24/7, autoplay, filter, ownership, votes, and timers on disconnect."""
+    if state.prefetch_task is not None and not state.prefetch_task.done():
+        state.prefetch_task.cancel()
+    state.prefetch_task = None
+    state.session_owner_id = None
+    state.skip_votes.clear()
+    state.loop_mode = None
     state.is_247 = False
     state.autoplay = False
     state.active_filter = None
@@ -212,6 +222,20 @@ def _reset_session_flags(state: GuildMusicState) -> None:
     state.seek_offset_seconds = 0.0
     state.current_speed = 1.0
     state.consecutive_autoplay_errors = 0
+
+
+def _select_bitrate(guild: discord.Guild, vc: discord.VoiceClient) -> int:
+    """Select adaptive Opus bitrate (kbps) from guild boost tier and voice latency."""
+    tier = int(getattr(guild, "premium_tier", 0) or 0)
+    if tier == 0:
+        return 64
+    latency = getattr(vc, "latency", None)
+    strong_conn = latency is not None and latency < 0.15
+    if tier >= 3 and strong_conn:
+        return 384
+    if tier == 2 and strong_conn:
+        return 256
+    return 128
 
 
 def _get_elapsed_seconds(state: GuildMusicState) -> float:
@@ -296,7 +320,7 @@ def _remove_from_queue_index(queue: deque[Track], index: int) -> Track:
         ) from exc
 
 
-def _format_loop_label(loop_mode: Literal["off", "track", "queue"]) -> str:
+def _format_loop_label(loop_mode: Literal["track", "queue"] | None) -> str:
     if loop_mode == "track":
         return "Track"
     if loop_mode == "queue":
@@ -317,7 +341,7 @@ def _format_duration(seconds: int | None) -> str:
 def _format_track_card_content(
     track: Track,
     *,
-    loop_mode: Literal["off", "track", "queue"] = "off",
+    loop_mode: Literal["track", "queue"] | None = None,
 ) -> tuple[str, str]:
     """Format compact clickable title/artist body and duration footer for a music card."""
     title_line = (
@@ -334,7 +358,7 @@ def _format_track_card_content(
         if track.is_autoplay
         else [f"Duration: {_format_duration(track.duration)}"]
     )
-    if loop_mode != "off":
+    if loop_mode is not None:
         footer_parts.append(f"Loop: {_format_loop_label(loop_mode)}")
 
     return "\n".join(body_lines), " • ".join(footer_parts)
@@ -343,7 +367,7 @@ def _format_track_card_content(
 async def _send_now_playing_card(
     channel: discord.abc.Messageable,
     track: Track,
-    loop_mode: Literal["off", "track", "queue"] = "off",
+    loop_mode: Literal["track", "queue"] | None = None,
 ) -> None:
     description, footer = _format_track_card_content(track, loop_mode=loop_mode)
 
@@ -395,6 +419,66 @@ class MusicCog(commands.Cog, name="Music"):
             state.inactivity_task.cancel()
         state.inactivity_task = None
 
+    @staticmethod
+    def _cancel_prefetch(state: GuildMusicState) -> None:
+        if state.prefetch_task is not None and not state.prefetch_task.done():
+            state.prefetch_task.cancel()
+        state.prefetch_task = None
+
+    async def _prefetch_next(self, guild_id: int, target_track: Track) -> None:
+        """Resolve the upcoming track's metadata in background to eliminate inter-track lag."""
+        try:
+            resolved = await self._resolve_playback_track(target_track)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("Background prefetch failed for '%s' in guild %s.", target_track.title, guild_id, exc_info=True)
+            return
+
+        target_track.webpage_url = resolved.webpage_url
+        target_track.title = resolved.title
+        target_track.artist = resolved.artist or target_track.artist
+        target_track.duration = resolved.duration or target_track.duration
+        target_track.thumbnail = resolved.thumbnail or target_track.thumbnail
+
+    def _schedule_prefetch(self, guild_id: int) -> None:
+        state = self._get_state(guild_id)
+        self._cancel_prefetch(state)
+        if not state.queue:
+            return
+        next_track = state.queue[0]
+        if next_track.webpage_url:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        state.prefetch_task = asyncio.create_task(
+            self._prefetch_next(guild_id, next_track)
+        )
+
+    async def _disconnect_and_reset(
+        self,
+        guild: discord.Guild,
+        vc: discord.VoiceClient,
+        state: GuildMusicState,
+    ) -> None:
+        """Stop audio, terminate/reap subprocesses, reset session state, and disconnect VC."""
+        async with state.lock:
+            state.stopping = True
+            state.skipping = False
+            self._cancel_inactivity_timer(state)
+            self._cancel_prefetch(state)
+            state.queue.clear()
+            state.current = None
+            _reset_session_flags(state)
+            if vc.is_playing() or vc.is_paused():
+                vc.stop()
+            self._terminate_ytdlp_process(state.ytdlp_proc, state=state)
+            await vc.disconnect(force=False)
+            state.stopping = False
+        await self._sync_presence(None)
+
     async def _sync_presence(self, track: Track | None = None) -> None:
         """Update Dhwani's status to the active track or revert to default."""
         try:
@@ -443,21 +527,12 @@ class MusicCog(commands.Cog, name="Music"):
                 return
 
             vc = guild.voice_client
-            if isinstance(vc, discord.VoiceClient) and vc.is_playing():
+            if not isinstance(vc, discord.VoiceClient) or not vc.is_connected():
+                return
+            if vc.is_playing():
                 return
 
-            async with state.lock:
-                state.stopping = True
-                state.queue.clear()
-                state.current = None
-                _reset_session_flags(state)
-                if isinstance(vc, discord.VoiceClient) and (vc.is_playing() or vc.is_paused()):
-                    vc.stop()
-                self._terminate_ytdlp_process(state.ytdlp_proc, state=state)
-                await vc.disconnect(force=False)
-                state.stopping = False
-
-            await self._sync_presence(None)
+            await self._disconnect_and_reset(guild, vc, state)
 
             if state.text_channel_id:
                 channel = guild.get_channel(state.text_channel_id)
@@ -1431,6 +1506,8 @@ class MusicCog(commands.Cog, name="Music"):
         self._cancel_inactivity_timer(state)
         state.current = track
         state.skipping = False
+        if seek_seconds <= 0.05:
+            state.skip_votes.clear()
         state.ytdlp_proc = ytdlp_proc
         state.seek_offset_seconds = seek_seconds
         state.playback_started_at = time.monotonic()
@@ -1488,14 +1565,21 @@ class MusicCog(commands.Cog, name="Music"):
                 )
 
         try:
+            bitrate = _select_bitrate(guild, vc)
             logger.info(
-                "Dhwani starting piped playback in guild %s: '%s' (filter=%s, seek=%.2fs)",
+                "Dhwani starting piped playback in guild %s: '%s' (filter=%s, seek=%.2fs, bitrate=%dkbps)",
                 guild.id,
                 track.title,
                 state.active_filter or "none",
                 seek_seconds,
+                bitrate,
             )
-            vc.play(audio_source, after=_after_playback)
+            vc.play(
+                audio_source,
+                bitrate=bitrate,
+                signal_type="music",
+                after=_after_playback,
+            )
         except Exception as exc:
             logger.exception(
                 "vc.play() failed for '%s' in guild %s.",
@@ -1525,6 +1609,7 @@ class MusicCog(commands.Cog, name="Music"):
             return False
 
         state.consecutive_autoplay_errors = 0
+        self._schedule_prefetch(guild.id)
         await self._sync_presence(track)
         if send_now_playing and state.text_channel_id:
             channel = guild.get_channel(state.text_channel_id)
@@ -1644,6 +1729,7 @@ class MusicCog(commands.Cog, name="Music"):
             finished_track = state.current
             was_skipped = state.skipping
             state.skipping = False
+            state.skip_votes.clear()
             state.current = None
             state.playback_started_at = None
             state.paused_at = None
@@ -1665,7 +1751,7 @@ class MusicCog(commands.Cog, name="Music"):
 
             if (
                 not state.queue
-                and state.loop_mode == "off"
+                and state.loop_mode is None
                 and state.autoplay
                 and finished_track is not None
                 and state.consecutive_autoplay_errors < 2
@@ -1724,6 +1810,16 @@ class MusicCog(commands.Cog, name="Music"):
 
         vc = guild.voice_client
         if isinstance(vc, discord.VoiceClient) and vc.is_connected() and vc.channel:
+            left_bot_vc = (
+                before.channel is not None
+                and before.channel.id == vc.channel.id
+                and (after.channel is None or after.channel.id != vc.channel.id)
+            )
+            if left_bot_vc:
+                state.skip_votes.discard(member.id)
+                if state.session_owner_id is not None and member.id == state.session_owner_id:
+                    state.session_owner_id = None
+
             humans = [m for m in vc.channel.members if not m.bot]
             if not humans:
                 await self._schedule_inactivity_disconnect(guild.id)
@@ -1755,9 +1851,11 @@ class MusicCog(commands.Cog, name="Music"):
     )
     @commands.guild_only()
     async def join(self, ctx: commands.Context[DhwaniBot]) -> None:
-        """Join the user's voice channel and start idle timer unless 24/7 mode is enabled."""
+        """Join the user's voice channel and set session ownership."""
         if ctx.guild is None:
             return
+        existing_vc = ctx.guild.voice_client
+        was_connected = isinstance(existing_vc, discord.VoiceClient) and existing_vc.is_connected()
         vc = await self._ensure_voice(ctx)
         if vc is None or vc.channel is None:
             return
@@ -1765,6 +1863,8 @@ class MusicCog(commands.Cog, name="Music"):
         state = self._get_state(ctx.guild.id)
         if ctx.channel:
             state.text_channel_id = ctx.channel.id
+        if not was_connected or state.session_owner_id is None:
+            state.session_owner_id = ctx.author.id
 
         if not vc.is_playing() and not vc.is_paused():
             await self._schedule_inactivity_disconnect(ctx.guild.id)
@@ -1774,10 +1874,101 @@ class MusicCog(commands.Cog, name="Music"):
             if state.is_247
             else f"Dhwani will disconnect after **{INACTIVITY_TIMEOUT_SECONDS // 60} minutes** of inactivity."
         )
+        owner_icon = get_emoji("mus_owner", guild=ctx.guild)
         await send_success(
             ctx,
             "Joined Voice Channel",
-            f"Connected to {vc.channel.mention}.\n{suffix}",
+            f"Connected to {vc.channel.mention}.\n{owner_icon} Session Owner: <@{state.session_owner_id}>\n{suffix}",
+        )
+
+    @commands.hybrid_command(
+        name="to",
+        description="Transfer VC session ownership to another member in the same voice channel.",
+    )
+    @commands.guild_only()
+    @app_commands.describe(member="Member in Dhwani's voice channel to receive ownership.")
+    async def transfer_owner_cmd(
+        self, ctx: commands.Context[DhwaniBot], member: discord.Member
+    ) -> None:
+        """Transfer Dhwani VC session ownership to another listener in the same VC."""
+        if ctx.guild is None or not isinstance(ctx.author, discord.Member):
+            return
+        vc = ctx.guild.voice_client
+        if not isinstance(vc, discord.VoiceClient) or not vc.is_connected() or vc.channel is None:
+            await send_error(
+                ctx,
+                "Not Connected",
+                "Dhwani is not connected to a voice channel.",
+            )
+            return
+
+        state = self._get_state(ctx.guild.id)
+        if state.session_owner_id is not None:
+            is_allowed = ctx.author.id == state.session_owner_id
+        else:
+            is_allowed = await is_management_member(self.bot, ctx.guild, ctx.author)
+
+        if not is_allowed:
+            await send_error(
+                ctx,
+                "Permission Denied",
+                "Only the current session owner (or Admin / Management if no owner is active) can transfer ownership.",
+            )
+            return
+
+        if member.bot:
+            await send_error(
+                ctx,
+                "Invalid Target",
+                "Session ownership cannot be transferred to a bot.",
+            )
+            return
+
+        if (
+            member.voice is None
+            or member.voice.channel is None
+            or member.voice.channel.id != vc.channel.id
+        ):
+            await send_error(
+                ctx,
+                "Not in Same VC",
+                f"{member.mention} must be connected inside {vc.channel.mention}.",
+            )
+            return
+
+        state.session_owner_id = member.id
+        owner_icon = get_emoji("mus_owner", guild=ctx.guild)
+        await send_success(
+            ctx,
+            f"{owner_icon} Session Ownership Transferred",
+            f"{member.mention} is now the **Session Owner** in {vc.channel.mention}.",
+        )
+
+    @commands.hybrid_command(
+        name="disconnect",
+        aliases=["dc"],
+        description="Disconnect from VC, clear the queue, and reset session settings.",
+    )
+    @commands.guild_only()
+    async def disconnect_cmd(self, ctx: commands.Context[DhwaniBot]) -> None:
+        """Cleanly disconnect Dhwani and reset all session state."""
+        guild = ctx.guild
+        vc = guild.voice_client if guild else None
+        if guild is None or not isinstance(vc, discord.VoiceClient) or not vc.is_connected():
+            await send_error(
+                ctx,
+                "Not Connected",
+                "Dhwani is not connected to a voice channel.",
+            )
+            return
+
+        state = self._get_state(guild.id)
+        await self._disconnect_and_reset(guild, vc, state)
+        dc_icon = get_emoji("mus_dc", guild=guild)
+        await send_success(
+            ctx,
+            f"{dc_icon} Disconnected",
+            "Left the voice channel, cleared the queue, and reset session settings.",
         )
 
     @commands.hybrid_command(
@@ -1823,6 +2014,7 @@ class MusicCog(commands.Cog, name="Music"):
 
     @commands.hybrid_command(
         name="play",
+        aliases=["p"],
         description="Play a track or playlist from Spotify or YouTube (Spotify search priority).",
     )
     @commands.guild_only()
@@ -1831,14 +2023,20 @@ class MusicCog(commands.Cog, name="Music"):
         self, ctx: commands.Context[DhwaniBot], *, query: str
     ) -> None:
         """Queue and play audio using Spotify priority for text searches."""
+        if ctx.guild is None:
+            return
         await ctx.defer()
+        existing_vc = ctx.guild.voice_client
+        was_connected = isinstance(existing_vc, discord.VoiceClient) and existing_vc.is_connected()
         vc = await self._ensure_voice(ctx)
-        if vc is None or ctx.guild is None:
+        if vc is None:
             return
 
         state = self._get_state(ctx.guild.id)
         if ctx.channel:
             state.text_channel_id = ctx.channel.id
+        if not was_connected:
+            state.session_owner_id = ctx.author.id
 
         remaining_slots = MAX_QUEUE_SIZE - len(state.queue)
         if remaining_slots <= 0:
@@ -1884,6 +2082,8 @@ class MusicCog(commands.Cog, name="Music"):
 
         if is_idle:
             await self._play_next(ctx.guild.id)
+        else:
+            self._schedule_prefetch(ctx.guild.id)
 
     @commands.hybrid_command(name="pause", description="Pause the current track.")
     @commands.guild_only()
@@ -1926,10 +2126,14 @@ class MusicCog(commands.Cog, name="Music"):
         await self._sync_presence(state.current)
         await send_success(ctx, "Resumed", "Resumed playback.")
 
-    @commands.hybrid_command(name="skip", description="Skip the current track.")
+    @commands.hybrid_command(
+        name="skip",
+        aliases=["s"],
+        description="Skip the current track (owner bypass or >50% listener vote).",
+    )
     @commands.guild_only()
     async def skip(self, ctx: commands.Context[DhwaniBot]) -> None:
-        """Skip the currently playing track."""
+        """Skip the currently playing track via session owner bypass or majority vote."""
         guild = ctx.guild
         vc = guild.voice_client if guild else None
         if guild is None or not isinstance(vc, discord.VoiceClient) or (
@@ -1942,50 +2146,133 @@ class MusicCog(commands.Cog, name="Music"):
             )
             return
 
+        if (
+            not isinstance(ctx.author, discord.Member)
+            or ctx.author.voice is None
+            or ctx.author.voice.channel is None
+            or vc.channel is None
+            or ctx.author.voice.channel.id != vc.channel.id
+        ):
+            await send_error(
+                ctx,
+                "Not in Same VC",
+                f"Join {vc.channel.mention if vc.channel else 'Dhwani'}'s voice channel to skip tracks.",
+            )
+            return
+
         state = self._get_state(guild.id)
         skipped_title = state.current.title if state.current else "Current track"
-        state.skipping = True
-        vc.stop()
-        self._terminate_ytdlp_process(state.ytdlp_proc, state=state, close_stdout=False)
-        await send_neutral(
-            ctx, "Skipped", f"Skipped **{skipped_title}**."
+
+        def _trigger_skip() -> None:
+            state.skipping = True
+            state.skip_votes.clear()
+            vc.stop()
+            self._terminate_ytdlp_process(state.ytdlp_proc, state=state, close_stdout=False)
+
+        if state.session_owner_id is not None and ctx.author.id == state.session_owner_id:
+            _trigger_skip()
+            owner_icon = get_emoji("mus_owner", guild=guild)
+            await send_neutral(
+                ctx,
+                f"{owner_icon} Track Skipped",
+                f"Skipped **{skipped_title}**.",
+            )
+            return
+
+        humans = [m for m in vc.channel.members if not m.bot]
+        needed = (len(humans) // 2) + 1
+        vote_icon = get_emoji("mus_vote", guild=guild)
+
+        if ctx.author.id in state.skip_votes:
+            await send_neutral(
+                ctx,
+                f"{vote_icon} Already Voted",
+                f"You already voted to skip (**{len(state.skip_votes)}/{needed}** votes).",
+            )
+            return
+
+        state.skip_votes.add(ctx.author.id)
+        if len(state.skip_votes) >= needed:
+            _trigger_skip()
+            await send_success(
+                ctx,
+                f"{vote_icon} Vote Skip Passed",
+                f"Reached **{needed}/{needed}** votes — skipped **{skipped_title}**.",
+            )
+            return
+
+        await send_info(
+            ctx,
+            f"{vote_icon} Vote to Skip",
+            f"**{len(state.skip_votes)}/{needed}** votes to skip **{skipped_title}**.",
         )
 
     @commands.hybrid_command(
         name="loop",
-        description="Toggle track or queue looping (?loop, ?loop track, ?loop queue).",
+        description="Set track, queue, or reset looping (?loop t|q|r).",
     )
     @commands.guild_only()
-    @app_commands.describe(mode="Choose 'track' or 'queue' (defaults to 'track').")
+    @app_commands.describe(mode="Loop mode: track (t), queue (q), or reset (r).")
+    @app_commands.choices(
+        mode=[
+            app_commands.Choice(name="Track (t)", value="track"),
+            app_commands.Choice(name="Queue (q)", value="queue"),
+            app_commands.Choice(name="Reset (r)", value="reset"),
+        ]
+    )
     async def loop_cmd(
         self,
         ctx: commands.Context[DhwaniBot],
-        mode: Literal["track", "queue"] | None = None,
+        mode: str | None = None,
     ) -> None:
-        """Toggle track or queue loop mode for this server."""
+        """Set or reset track/queue loop mode for this session."""
         if ctx.guild is None:
             return
         state = self._get_state(ctx.guild.id)
-        target_mode: Literal["track", "queue"] = mode or "track"
+        clean = (mode or "").strip().lower()
+        mode_map: dict[str, Literal["track", "queue"] | None] = {
+            "track": "track",
+            "t": "track",
+            "queue": "queue",
+            "q": "queue",
+            "reset": None,
+            "r": None,
+        }
+        if clean not in mode_map:
+            await send_info(
+                ctx,
+                "Loop Modes",
+                (
+                    "Choose a valid loop mode:\n"
+                    "• `track` (`t`) — Loop the current track\n"
+                    "• `queue` (`q`) — Loop the entire queue\n"
+                    "• `reset` (`r`) — Disable looping"
+                ),
+                footer=f"Current Loop: {_format_loop_label(state.loop_mode)}",
+            )
+            return
 
-        if state.loop_mode == target_mode:
-            state.loop_mode = "off"
+        chosen = mode_map[clean]
+        state.loop_mode = chosen
+        if chosen is None:
             await send_neutral(
                 ctx,
-                "Loop Disabled",
-                f"{_format_loop_label(target_mode)} loop is now **OFF**.",
+                "Loop Reset",
+                "Looping is now **OFF**.",
+            )
+        elif chosen == "track":
+            icon = get_emoji("mus_loop_track", guild=ctx.guild)
+            await send_success(
+                ctx,
+                f"{icon} Loop Enabled (Track)",
+                "Current track will repeat until reset or skipped.",
             )
         else:
-            state.loop_mode = target_mode
-            desc = (
-                "Current track will repeat until turned off or skipped."
-                if target_mode == "track"
-                else "Finished tracks will be re-added to the end of the queue."
-            )
-            await send_neutral(
+            icon = get_emoji("mus_loop_queue", guild=ctx.guild)
+            await send_success(
                 ctx,
-                f"Loop Enabled ({_format_loop_label(target_mode)})",
-                desc,
+                f"{icon} Loop Enabled (Queue)",
+                "Finished tracks will be re-added to the end of the queue.",
             )
 
     @commands.hybrid_command(
@@ -2010,6 +2297,8 @@ class MusicCog(commands.Cog, name="Music"):
             random.shuffle(items)
             state.queue = deque(items)
             count = len(state.queue)
+
+        self._schedule_prefetch(ctx.guild.id)
 
         await send_success(
             ctx,
@@ -2081,21 +2370,7 @@ class MusicCog(commands.Cog, name="Music"):
             return
 
         state = self._get_state(guild.id)
-        async with state.lock:
-            state.stopping = True
-            state.skipping = False
-            state.loop_mode = "off"
-            self._cancel_inactivity_timer(state)
-            state.queue.clear()
-            state.current = None
-            _reset_session_flags(state)
-            if vc.is_playing() or vc.is_paused():
-                vc.stop()
-            self._terminate_ytdlp_process(state.ytdlp_proc, state=state)
-            await vc.disconnect(force=False)
-            state.stopping = False
-
-        await self._sync_presence(None)
+        await self._disconnect_and_reset(guild, vc, state)
         await send_success(
             ctx,
             "Stopped",
@@ -2183,6 +2458,9 @@ class MusicCog(commands.Cog, name="Music"):
             await send_error(ctx, "OutOfIndex", str(exc))
             return
 
+        if index == 1:
+            self._schedule_prefetch(ctx.guild.id)
+
         if len(added) == 1:
             msg, footer = _format_track_card_content(added[0])
             await send_success(
@@ -2218,6 +2496,9 @@ class MusicCog(commands.Cog, name="Music"):
             await send_error(ctx, "OutOfIndex", str(exc))
             return
 
+        if index == 1:
+            self._schedule_prefetch(ctx.guild.id)
+
         msg, footer = _format_track_card_content(removed)
         await send_success(
             ctx,
@@ -2239,6 +2520,7 @@ class MusicCog(commands.Cog, name="Music"):
         async with state.lock:
             cleared = len(state.queue)
             state.queue.clear()
+            self._cancel_prefetch(state)
 
         icon = get_emoji("mus_clear", guild=ctx.guild)
         if cleared == 0:

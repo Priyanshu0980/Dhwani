@@ -104,12 +104,12 @@ HELP_MODULES: tuple[HelpModule, ...] = (
         label="Music",
         aliases=("music", "song", "songs"),
         commands_template=(
-            "`{p}join` — Join your voice channel • `{p}247` — Session 24/7 mode\n"
-            "`{p}play <query/url>` — Play track or playlist (Spotify priority)\n"
+            "`{p}join` • `{p}disconnect` (`{p}dc`) • `{p}247` — Session VC & 24/7\n"
+            "`{p}play <query/url>` (`{p}p`) • `{p}to @user` — Play & session owner\n"
             "`{p}add <song> <pos>` • `{p}remove <pos>` • `{p}clear` — Queue control\n"
+            "`{p}skip` (`{p}s`) • `{p}loop <track(t)|queue(q)|reset(r)>` • `{p}shuffle`\n"
             "`{p}autoplay` • `{p}filter <8d|lofi|slowmo|reset>`\n"
-            "`{p}pause` • `{p}resume` • `{p}skip` • `{p}stop`\n"
-            "`{p}loop [track|queue]` • `{p}shuffle` • `{p}queue`"
+            "`{p}pause` • `{p}resume` • `{p}queue` • `{p}stop`"
         ),
     ),
     HelpModule(
