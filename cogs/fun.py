@@ -39,13 +39,21 @@ FONTS_DIR = Path(__file__).resolve().parent.parent / "assets" / "fonts"
 FONT_FILES: dict[str, str] = {
     "Inter": "Inter-Regular.ttf",
     "PolySans": "PolySans.ttf",
-    "Serif": "Serif.ttf",
+    "JetBrains Mono": "JetBrainsMono-Regular.ttf",
     "Times New Roman": "TimesNewRoman.ttf",
 }
 BOLD_FONT_FILE = "Inter-Bold.ttf"
 
-ColorMode = Literal["B&W", "Colored"]
-QuoteFontName = Literal["Inter", "PolySans", "Serif", "Times New Roman"]
+ColorMode = Literal["bw", "colored"]
+QuoteFontName = Literal["Inter", "PolySans", "JetBrains Mono", "Times New Roman"]
+
+_FONT_MATCHERS: dict[str, tuple[str, ...]] = {
+    "Inter": ("inter-regular", "inter"),
+    "InterBold": ("inter-bold", "bold"),
+    "PolySans": ("polysans", "plusjakarta", "dmsans"),
+    "JetBrains Mono": ("jetbrains",),
+    "Times New Roman": ("times", "tinos"),
+}
 
 _METER_TIERS: tuple[tuple[int, str], ...] = (
     (10, "Barely registering on the radar."),
@@ -105,27 +113,77 @@ def _build_ship_name(first_name: str, second_name: str) -> str:
     return combined or f"{a[:2]}{b[-2:]}"
 
 
+@lru_cache(maxsize=8)
+def _discover_font_files() -> dict[str, Path]:
+    """Scan assets/fonts for valid .ttf/.otf font files mapped case-insensitively."""
+    discovered: dict[str, Path] = {}
+    if not FONTS_DIR.is_dir():
+        logger.warning("Fonts directory does not exist: %s", FONTS_DIR)
+        return discovered
+
+    font_paths = sorted(
+        p
+        for p in FONTS_DIR.iterdir()
+        if p.is_file() and p.suffix.lower() in {".ttf", ".otf"}
+    )
+    if not font_paths:
+        logger.warning("No .ttf or .otf font files found in %s.", FONTS_DIR)
+        return discovered
+
+    for style, tokens in _FONT_MATCHERS.items():
+        for token in tokens:
+            match = next(
+                (p for p in font_paths if token in p.name.lower()),
+                None,
+            )
+            if match is not None:
+                discovered[style] = match
+                break
+
+    if "fallback" not in discovered:
+        discovered["fallback"] = discovered.get("Inter") or font_paths[0]
+    return discovered
+
+
 @lru_cache(maxsize=64)
+def _get_font(
+    style: str = "Inter",
+    size: int = 32,
+    *,
+    bold: bool = False,
+) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """Load a TrueType/OpenType font for the given style, falling back only if no fonts exist."""
+    font_map = _discover_font_files()
+    preferred_key = "InterBold" if bold and "InterBold" in font_map else style
+    candidates: list[Path] = []
+    for key in (preferred_key, "Inter", "fallback"):
+        candidate = font_map.get(key)
+        if candidate is not None and candidate not in candidates:
+            candidates.append(candidate)
+
+    for path in candidates:
+        try:
+            return ImageFont.truetype(str(path), size=size)
+        except OSError as exc:
+            logger.warning("Failed to open font file '%s': %s", path, exc)
+
+    logger.warning(
+        "Falling back to Pillow default font because no usable .ttf/.otf files were found in %s.",
+        FONTS_DIR,
+    )
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
 def _load_font(
     font_key: str = "Inter",
     size: int = 32,
     *,
     bold: bool = False,
-) -> ImageFont.FreeTypeFont:
-    target_name = BOLD_FONT_FILE if bold else FONT_FILES.get(font_key, "Inter-Regular.ttf")
-    candidates = [
-        FONTS_DIR / target_name,
-        FONTS_DIR / "Inter-Regular.ttf",
-    ]
-    for path in candidates:
-        if path.is_file():
-            try:
-                return ImageFont.truetype(str(path), size=size)
-            except OSError:
-                continue
-    raise FileNotFoundError(
-        f"No valid .ttf font file found in {FONTS_DIR}. Expected {target_name}."
-    )
+) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    return _get_font(font_key, size, bold=bold)
 
 
 @lru_cache(maxsize=8)
@@ -269,12 +327,12 @@ def _fit_font_for_width(
     min_size: int,
     font_key: str = "Inter",
     bold: bool = False,
-) -> ImageFont.FreeTypeFont:
+) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     for sz in range(start_size, min_size - 1, -2):
-        font = _load_font(font_key, sz, bold=bold)
+        font = _get_font(font_key, sz, bold=bold)
         if font.getlength(text) <= max_width:
             return font
-    return _load_font(font_key, min_size, bold=bold)
+    return _get_font(font_key, min_size, bold=bold)
 
 
 def _render_ship_image(
@@ -392,7 +450,9 @@ def _render_ship_image(
 
 
 def _wrap_text_to_width(
-    text: str, font: ImageFont.FreeTypeFont, max_width: int
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    max_width: int,
 ) -> list[str]:
     """Wrap multi-paragraph text strictly by rendered pixel width."""
     wrapped: list[str] = []
@@ -435,14 +495,19 @@ def _render_quote_image(
     quote_text: str,
     display_name: str,
     username: str,
-    color_mode: ColorMode = "B&W",
-    font_name: QuoteFontName = "Inter",
+    color_mode: str = "bw",
+    font_style: str = "Inter",
+    font_name: str | None = None,
 ) -> io.BytesIO:
     """Render the 1280x720 16:9 quote graphic with blended left avatar and right typography."""
+    resolved_font = font_name or font_style or "Inter"
+    normalized_color = color_mode.strip().lower()
+    is_bw = normalized_color in {"bw", "b&w"}
+
     clean_quote = _sanitize_text(
         quote_text,
         fallback="...",
-        font_key=font_name,
+        font_key=resolved_font,
         preserve_newlines=True,
     ) or "..."
     clean_display = (
@@ -452,26 +517,24 @@ def _render_quote_image(
 
     canvas = Image.new("RGB", (CANVAS_WIDTH, CANVAS_HEIGHT), QUOTE_BG)
 
-    # Left 50% (0..640 x 0..720): scaled avatar blended smoothly into pure black across x=450..640
+    # Left 50% (0..640 x 0..720): scaled avatar blended smoothly into pure black across x=440..640
     left_w = 640
-    avatar_panel = ImageOps.fit(
+    avatar = ImageOps.fit(
         _decode_avatar_image(avatar_bytes).convert("RGB"),
         (left_w, CANVAS_HEIGHT),
         method=Image.Resampling.LANCZOS,
     )
-    if color_mode == "B&W":
-        gray = ImageOps.grayscale(avatar_panel)
-        avatar_panel = ImageEnhance.Contrast(gray).enhance(1.12).convert("RGB")
+    if is_bw:
+        avatar = ImageEnhance.Contrast(ImageOps.grayscale(avatar)).enhance(1.12).convert("RGB")
 
-    fade_start = 450
+    fade_start = 440
     fade_row = Image.new("L", (left_w, 1), 255)
     for x in range(fade_start, left_w):
         progress = (x - fade_start) / max(1, (left_w - 1) - fade_start)
-        # Smooth cosine falloff blends cleanly with no hard edge
         alpha = int(round(255 * 0.5 * (1.0 + math.cos(math.pi * progress))))
         fade_row.putpixel((x, 0), max(0, min(255, alpha)))
     fade_mask = fade_row.resize((left_w, CANVAS_HEIGHT), Image.Resampling.NEAREST)
-    canvas.paste(avatar_panel, (0, 0), fade_mask)
+    canvas.paste(avatar, (0, 0), fade_mask)
 
     draw = ImageDraw.Draw(canvas)
 
@@ -480,11 +543,11 @@ def _render_quote_image(
     max_text_w = 548
     max_body_h = 370
 
-    chosen_font = _load_font(font_name, 22, bold=False)
+    chosen_font = _get_font(resolved_font, 22, bold=False)
     chosen_lines: list[str] = [clean_quote]
     line_step = 30
     for size in (44, 38, 32, 26, 22):
-        candidate_font = _load_font(font_name, size, bold=False)
+        candidate_font = _get_font(resolved_font, size, bold=False)
         lines = _wrap_text_to_width(clean_quote, candidate_font, max_text_w)
         step = int(size * 1.32)
         total_h = len(lines) * step
@@ -501,7 +564,7 @@ def _render_quote_image(
                 chosen_lines[-1] = f"{last.rstrip()}..."
             break
 
-    quote_mark_font = _load_font("Serif" if font_name in {"Serif", "Times New Roman"} else font_name, 96, bold=False)
+    quote_mark_font = _get_font(resolved_font, 96, bold=False)
     body_h = len(chosen_lines) * line_step
     attr_block_h = 74
     mark_h = 56
@@ -535,12 +598,12 @@ def _render_quote_image(
     return out
 
 
-async def _read_avatar_bytes(user: discord.abc.User) -> bytes | None:
+async def _read_avatar_bytes(user: discord.abc.User, *, size: int = 1024) -> bytes | None:
     try:
-        return await user.display_avatar.replace(format="png", size=512).read()
+        return await user.display_avatar.replace(format="png", size=size).read()
     except Exception:
         try:
-            return await user.default_avatar.replace(format="png", size=512).read()
+            return await user.default_avatar.replace(format="png", size=size).read()
         except Exception:
             return None
 
@@ -566,19 +629,19 @@ def _resolve_clean_prefix_text(message: discord.Message | None, raw_text: str) -
 
 
 class QuoteColorSelect(discord.ui.Select):
-    def __init__(self, current_mode: ColorMode = "B&W") -> None:
+    def __init__(self, current_mode: ColorMode = "bw") -> None:
         options = [
             discord.SelectOption(
                 label="B&W",
-                value="B&W",
+                value="bw",
                 description="Classic black & white avatar fade",
-                default=(current_mode == "B&W"),
+                default=(current_mode == "bw"),
             ),
             discord.SelectOption(
                 label="Colored",
-                value="Colored",
+                value="colored",
                 description="Keep full-color avatar",
-                default=(current_mode == "Colored"),
+                default=(current_mode == "colored"),
             ),
         ]
         super().__init__(
@@ -593,6 +656,19 @@ class QuoteColorSelect(discord.ui.Select):
         view = self.view
         if not isinstance(view, QuoteView):
             return
+        if interaction.user.id != view.author_id:
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "Not For You",
+                    f"Only <@{view.author_id}> can customize this quote.",
+                    guild_id=view.guild_id,
+                ),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await interaction.response.defer()
         await view._handle_update(interaction, color_mode=self.values[0])  # type: ignore[arg-type]
 
 
@@ -604,7 +680,7 @@ class QuoteFontSelect(discord.ui.Select):
                 value=name,
                 default=(current_font == name),
             )
-            for name in ("Inter", "PolySans", "Serif", "Times New Roman")
+            for name in ("Inter", "PolySans", "JetBrains Mono", "Times New Roman")
         ]
         super().__init__(
             placeholder="Font Family...",
@@ -618,7 +694,20 @@ class QuoteFontSelect(discord.ui.Select):
         view = self.view
         if not isinstance(view, QuoteView):
             return
-        await view._handle_update(interaction, font_name=self.values[0])  # type: ignore[arg-type]
+        if interaction.user.id != view.author_id:
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "Not For You",
+                    f"Only <@{view.author_id}> can customize this quote.",
+                    guild_id=view.guild_id,
+                ),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await interaction.response.defer()
+        await view._handle_update(interaction, font_style=self.values[0])  # type: ignore[arg-type]
 
 
 class QuoteView(discord.ui.View):
@@ -635,18 +724,19 @@ class QuoteView(discord.ui.View):
         username: str,
     ) -> None:
         super().__init__(timeout=60)
+        self.author_id = invoker_id
         self.invoker_id = invoker_id
         self.guild_id = guild_id
         self.avatar_bytes = avatar_bytes
         self.quote_text = quote_text
         self.display_name = display_name
         self.username = username
-        self.color_mode: ColorMode = "B&W"
-        self.font_name: QuoteFontName = "Inter"
+        self.color_mode: ColorMode = "bw"
+        self.font_style: QuoteFontName = "Inter"
         self.message: discord.Message | None = None
 
         self.color_select = QuoteColorSelect(self.color_mode)
-        self.font_select = QuoteFontSelect(self.font_name)
+        self.font_select = QuoteFontSelect(self.font_style)
         self.add_item(self.color_select)
         self.add_item(self.font_select)
 
@@ -655,43 +745,46 @@ class QuoteView(discord.ui.View):
         interaction: discord.Interaction,
         *,
         color_mode: ColorMode | None = None,
-        font_name: QuoteFontName | None = None,
+        font_style: QuoteFontName | None = None,
     ) -> None:
-        if interaction.user.id != self.invoker_id:
-            await interaction.response.send_message(
-                embed=error_embed(
-                    "Not For You",
-                    f"Only <@{self.invoker_id}> can customize this quote.",
-                    guild_id=self.guild_id,
-                ),
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-
         if color_mode is not None:
             self.color_mode = color_mode
             for opt in self.color_select.options:
                 opt.default = opt.value == color_mode
-        if font_name is not None:
-            self.font_name = font_name
+        if font_style is not None:
+            self.font_style = font_style
             for opt in self.font_select.options:
-                opt.default = opt.value == font_name
+                opt.default = opt.value == font_style
 
-        buf = await asyncio.to_thread(
-            _render_quote_image,
-            avatar_bytes=self.avatar_bytes,
-            quote_text=self.quote_text,
-            display_name=self.display_name,
-            username=self.username,
-            color_mode=self.color_mode,
-            font_name=self.font_name,
-        )
-        await interaction.response.edit_message(
-            attachments=[discord.File(buf, filename="Dhwani_Quote.png")],
-            view=self,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        try:
+            buf = await asyncio.to_thread(
+                _render_quote_image,
+                avatar_bytes=self.avatar_bytes,
+                quote_text=self.quote_text,
+                display_name=self.display_name,
+                username=self.username,
+                color_mode=self.color_mode,
+                font_style=self.font_style,
+            )
+            await interaction.edit_original_response(
+                attachments=[discord.File(buf, filename="Dhwani_Quote.png")],
+                view=self,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except Exception as exc:
+            logger.exception("Failed updating quote image via dropdown interaction.")
+            try:
+                await interaction.followup.send(
+                    embed=error_embed(
+                        "Quote Update Failed",
+                        f"Could not update quote image: {exc}",
+                        guild_id=self.guild_id,
+                    ),
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException:
+                pass
 
     async def on_timeout(self) -> None:
         if self.message is not None:
@@ -925,15 +1018,15 @@ class FunCog(commands.Cog, name="Fun"):
             return
 
         await ctx.defer()
-        avatar_bytes = await _read_avatar_bytes(quote_author)
+        avatar_bytes = await _read_avatar_bytes(quote_author, size=1024)
         buf = await asyncio.to_thread(
             _render_quote_image,
             avatar_bytes=avatar_bytes,
             quote_text=quote_text,
             display_name=quote_author.display_name,
             username=quote_author.name,
-            color_mode="B&W",
-            font_name="Inter",
+            color_mode="bw",
+            font_style="Inter",
         )
         view = QuoteView(
             invoker_id=ctx.author.id,
