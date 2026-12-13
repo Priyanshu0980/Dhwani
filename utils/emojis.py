@@ -1,29 +1,167 @@
-"""Centralized emoji registry and lookup helpers for Dhwani."""
+"""Centralized ``dw_*`` Application Emoji registry, sync, and lookup helpers for Dhwani."""
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
+import discord
+
 if TYPE_CHECKING:
-    import discord
+    from discord.ext import commands
+
+logger = logging.getLogger("dhwani.emojis")
 
 EMOJI_FALLBACKS: dict[str, str] = {
-    "fun_gay": "🏳️‍🌈",
-    "fun_lesbian": "💞",
-    "fun_pp": "🍆",
-    "fun_ship": "💘",
-    "fun_quote": "💬",
-    "ruler": "📏",
-    "mod_fun": "🎉",
-    "mus_autoplay": "♾️",
-    "mus_filter": "🎛️",
-    "mus_clear": "🧹",
-    "mus_loop_track": "🔂",
-    "mus_loop_queue": "🔁",
-    "mus_owner": "👑",
-    "mus_vote": "🗳️",
-    "mus_dc": "🔌",
+    # Core Dhwani branding & status icons
+    "dw_logo": "🪔",
+    "dw_success": "✅",
+    "dw_error": "❌",
+    "dw_warn": "⚠️",
+    "dw_info": "ℹ️",
+    "dw_shield": "🛡️",
+    "dw_case": "📁",
+    "dw_dot": "•",
+    # Music module
+    "dw_music_now_playing": "🎵",
+    "dw_music_play": "▶️",
+    "dw_music_pause": "⏸️",
+    "dw_music_resume": "▶️",
+    "dw_music_stop": "⏹️",
+    "dw_music_skip": "⏭️",
+    "dw_music_queue": "📜",
+    "dw_music_loop_track": "🔂",
+    "dw_music_loop_queue": "🔁",
+    "dw_music_loop_reset": "🔁",
+    "dw_music_shuffle": "🔀",
+    "dw_music_autoplay": "♾️",
+    "dw_music_filter": "🎛️",
+    "dw_music_clear": "🧹",
+    "dw_music_add": "➕",
+    "dw_music_remove": "➖",
+    "dw_music_join": "🔊",
+    "dw_music_dc": "🔌",
+    "dw_music_247": "🕒",
+    "dw_music_owner": "👑",
+    "dw_mus_vote_up": "👍",
+    "dw_mus_vote_down": "👎",
+    # TempVoice module
+    "dw_tempvoice_hub": "🎙️",
+    "dw_tempvoice_name": "✏️",
+    "dw_tempvoice_limit": "👥",
+    "dw_tempvoice_privacy": "🔒",
+    "dw_tempvoice_waiting": "⏳",
+    "dw_tempvoice_chat": "💬",
+    "dw_tempvoice_trust": "✅",
+    "dw_tempvoice_untrust": "❎",
+    "dw_tempvoice_invite": "📩",
+    "dw_tempvoice_kick": "🥾",
+    "dw_tempvoice_region": "🌐",
+    "dw_tempvoice_block": "⛔",
+    "dw_tempvoice_unblock": "🔓",
+    "dw_tempvoice_claim": "👑",
+    "dw_tempvoice_transfer": "🔁",
+    "dw_tempvoice_delete": "🗑️",
+    # Help & module categories
+    "dw_module_config": "⚙️",
+    "dw_module_roles": "🎭",
+    "dw_module_chatmod": "🛡️",
+    "dw_module_vc": "🔊",
+    "dw_module_tempvoice": "🎙️",
+    "dw_module_music": "🎵",
+    "dw_module_ai": "🤖",
+    "dw_module_branding": "🎨",
+    "dw_module_fun": "🎉",
+    "dw_module_utility": "🔧",
+    # Chat moderation module
+    "dw_mod_warn": "⚠️",
+    "dw_mod_unwarn": "✅",
+    "dw_mod_mute": "🔇",
+    "dw_mod_unmute": "🔊",
+    "dw_mod_jail": "🔒",
+    "dw_mod_unjail": "🔓",
+    "dw_mod_purge": "🧹",
+    "dw_mod_cases": "📋",
+    "dw_mod_lock": "🔐",
+    "dw_mod_unlock": "🔓",
+    # Voice moderation module
+    "dw_voice_req": "🚪",
+    "dw_voice_inv": "📩",
+    "dw_voice_pull": "🧲",
+    "dw_voice_drag": "➡️",
+    "dw_voice_dc": "🔌",
+    "dw_voice_mute": "🔇",
+    "dw_voice_unmute": "🎙️",
+    "dw_voice_deaf": "🙉",
+    "dw_voice_undeaf": "👂",
+    "dw_voice_ban": "⛔",
+    "dw_voice_unban": "✅",
+    "dw_voice_bomb": "💣",
+    # Fun module
+    "dw_fun_gay": "🏳️‍🌈",
+    "dw_fun_lesbian": "💞",
+    "dw_fun_pp": "🍆",
+    "dw_fun_ruler": "📏",
+    "dw_fun_ship": "💘",
+    "dw_fun_quote": "💬",
 }
+
+# Maps legacy key names still referenced by older cogs onto standardized dw_* keys.
+_KEY_ALIASES: dict[str, str] = {
+    "fun_gay": "dw_fun_gay",
+    "fun_lesbian": "dw_fun_lesbian",
+    "fun_pp": "dw_fun_pp",
+    "fun_ship": "dw_fun_ship",
+    "fun_quote": "dw_fun_quote",
+    "ruler": "dw_fun_ruler",
+    "mod_fun": "dw_module_fun",
+    "mus_autoplay": "dw_music_autoplay",
+    "mus_filter": "dw_music_filter",
+    "mus_clear": "dw_music_clear",
+    "mus_loop_track": "dw_music_loop_track",
+    "mus_loop_queue": "dw_music_loop_queue",
+    "mus_owner": "dw_music_owner",
+    "mus_dc": "dw_music_dc",
+}
+
+# Live cache of Application Emojis starting with "dw_" (name -> "<:name:id>" / "<a:name:id>").
+APP_EMOJIS: dict[str, str] = {}
+
+
+def _canonical_key(key: str) -> str:
+    clean = key.strip()
+    return _KEY_ALIASES.get(clean, clean)
+
+
+async def sync_application_emojis(bot: commands.Bot) -> int:
+    """Fetch Discord Application Emojis and cache every ``dw_*`` entry cleanly."""
+    fetched = await bot.fetch_application_emojis()
+    synced: dict[str, str] = {}
+    for emoji in fetched:
+        if emoji.name.startswith("dw_"):
+            synced[emoji.name] = str(emoji)
+
+    APP_EMOJIS.clear()
+    APP_EMOJIS.update(synced)
+    logger.info("Synced %d dw_* application emoji(s).", len(APP_EMOJIS))
+    return len(APP_EMOJIS)
+
+
+def e(key: str, default: str = "") -> str:
+    """Return synced custom ``dw_*`` Application Emoji if present, else Unicode fallback."""
+    canonical = _canonical_key(key)
+    synced = APP_EMOJIS.get(canonical)
+    if synced is not None:
+        return synced
+    return EMOJI_FALLBACKS.get(canonical, default)
+
+
+def partial_emoji(key: str) -> discord.PartialEmoji | str:
+    """Return a ``discord.PartialEmoji`` for UI buttons/selects, or Unicode fallback string."""
+    raw = e(key)
+    if raw.startswith("<") and raw.endswith(">"):
+        return discord.PartialEmoji.from_str(raw)
+    return raw
 
 
 def get_emoji(
@@ -32,12 +170,17 @@ def get_emoji(
     guild: discord.Guild | None = None,
     default: str = "",
 ) -> str:
-    """Return a configured custom guild emoji if present, otherwise its Unicode fallback."""
+    """Return synced Application Emoji, optional matching guild emoji, or Unicode fallback."""
+    canonical = _canonical_key(key)
+    synced = APP_EMOJIS.get(canonical)
+    if synced is not None:
+        return synced
     if guild is not None:
+        target_names = {canonical.lower(), key.lower()}
         custom = next(
-            (e for e in guild.emojis if e.available and e.name.lower() == key.lower()),
+            (em for em in guild.emojis if em.available and em.name.lower() in target_names),
             None,
         )
         if custom is not None:
             return str(custom)
-    return EMOJI_FALLBACKS.get(key, default)
+    return EMOJI_FALLBACKS.get(canonical, default)

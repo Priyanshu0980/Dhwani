@@ -20,6 +20,7 @@ from discord.ext import commands
 
 from utils.embeds import COLOR_INFO, error_embed, send_card, send_error, send_info
 from utils.emojis import get_emoji
+from utils.resolvers import StrictMember
 
 if TYPE_CHECKING:
     from main import DhwaniBot
@@ -844,7 +845,7 @@ class FunCog(commands.Cog, name="Fun"):
     async def gay_cmd(
         self,
         ctx: commands.Context[DhwaniBot],
-        member: discord.Member | None = None,
+        member: StrictMember = None,  # type: ignore[assignment]
     ) -> None:
         await self._send_percent_meter(
             ctx,
@@ -862,7 +863,7 @@ class FunCog(commands.Cog, name="Fun"):
     async def lesbian_cmd(
         self,
         ctx: commands.Context[DhwaniBot],
-        member: discord.Member | None = None,
+        member: StrictMember = None,  # type: ignore[assignment]
     ) -> None:
         await self._send_percent_meter(
             ctx,
@@ -880,7 +881,7 @@ class FunCog(commands.Cog, name="Fun"):
     async def pp_cmd(
         self,
         ctx: commands.Context[DhwaniBot],
-        member: discord.Member | None = None,
+        member: StrictMember = None,  # type: ignore[assignment]
     ) -> None:
         target = member or ctx.author
         size = random.randint(0, 12)
@@ -915,7 +916,7 @@ class FunCog(commands.Cog, name="Fun"):
     async def ship_cmd(
         self,
         ctx: commands.Context[DhwaniBot],
-        member: discord.Member | None = None,
+        member: StrictMember = None,  # type: ignore[assignment]
     ) -> None:
         if ctx.guild is None:
             return

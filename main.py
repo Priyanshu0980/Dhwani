@@ -12,7 +12,8 @@ from discord.ext import commands
 from dotenv import load_dotenv
 
 from database import DEFAULT_PREFIX, Database
-from utils.embeds import register_branding_db, send_error
+from utils.embeds import COLOR_ERROR, register_branding_db, send_card, send_error
+from utils.emojis import get_emoji, sync_application_emojis
 from utils.logging_hooks import register_logging_db
 
 BOT_NAME = "Dhwani"
@@ -97,7 +98,7 @@ class DhwaniBot(commands.Bot):
             if (cmd is not None and cmd.root_parent is not None)
             else (cmd.name if cmd is not None else "")
         )
-        if root in {"setup", "config", "ping", "help"}:
+        if root in {"setup", "config", "ping", "help", "syncemojis"}:
             return True
         if await self.db.is_setup_complete(ctx.guild.id):
             return True
@@ -118,7 +119,7 @@ class DhwaniBot(commands.Bot):
             if root_parent is not None
             else (cmd.name if cmd is not None else "")
         )
-        if root in {"setup", "config", "ping", "help"}:
+        if root in {"setup", "config", "ping", "help", "syncemojis"}:
             return True
         if await self.db.is_setup_complete(interaction.guild.id):
             return True
@@ -155,8 +156,12 @@ class DhwaniBot(commands.Bot):
         await self.change_presence(status=discord.Status.online, activity=activity)
 
     async def setup_hook(self) -> None:
-        """Initialize database, load all cogs, and synchronize slash commands."""
+        """Initialize database, sync application emojis, load cogs, and sync slash commands."""
         await self.db.connect()
+        try:
+            await sync_application_emojis(self)
+        except discord.HTTPException as exc:
+            logger.warning("Could not sync dw_* application emojis during setup_hook: %s", exc)
 
         for extension in INITIAL_EXTENSIONS:
             try:
@@ -214,6 +219,19 @@ class DhwaniBot(commands.Bot):
             message = "This command can only be used inside a server."
         elif isinstance(error, commands.MissingRequiredArgument):
             message = f"Missing required argument: `{error.param.name}`."
+        elif isinstance(error, commands.MemberNotFound):
+            err_icon = get_emoji("dw_error", guild=ctx.guild)
+            try:
+                await send_card(
+                    ctx,
+                    title=f"{err_icon} Member Not Found",
+                    description=f"Could not find **{error.argument}** in this server.",
+                    color=COLOR_ERROR,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException:
+                logger.debug("Could not send error response for command %s.", ctx.command)
+            return
         elif isinstance(error, commands.BadArgument):
             message = f"Invalid argument: {error}"
         elif isinstance(error, commands.MissingPermissions):
@@ -250,6 +268,20 @@ class DhwaniBot(commands.Bot):
         error: app_commands.AppCommandError,
     ) -> None:
         """Global public error handler for slash commands."""
+        orig_cause = getattr(error, "__cause__", None) or getattr(error, "original", None)
+        if isinstance(orig_cause, commands.MemberNotFound):
+            err_icon = get_emoji("dw_error", guild=interaction.guild)
+            try:
+                await send_card(
+                    interaction,
+                    title=f"{err_icon} Member Not Found",
+                    description=f"Could not find **{orig_cause.argument}** in this server.",
+                    color=COLOR_ERROR,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException:
+                logger.debug("Could not send error response to interaction %s.", interaction.id)
+            return
         if isinstance(error, app_commands.NoPrivateMessage):
             message = str(error) or "This command can only be used inside a server."
         elif isinstance(error, app_commands.MissingPermissions):

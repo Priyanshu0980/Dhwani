@@ -29,6 +29,7 @@ from utils.permissions import (
     validate_management_hierarchy,
     validate_mod_hierarchy,
 )
+from utils.resolvers import FlexibleMember
 
 if TYPE_CHECKING:
     from main import DhwaniBot
@@ -184,7 +185,7 @@ class ConfigCog(commands.Cog, name="Config"):
     )
     @app_commands.describe(user="Member to toggle as a Dhwani Bot Admin.")
     async def config_bot_admin(
-        self, ctx: commands.Context[DhwaniBot], user: discord.Member
+        self, ctx: commands.Context[DhwaniBot], user: FlexibleMember
     ) -> None:
         if ctx.guild is None:
             await send_error(ctx, "Server Only", "This command can only be used inside a server.")

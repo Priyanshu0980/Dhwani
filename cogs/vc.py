@@ -32,6 +32,7 @@ from utils.permissions import (
     is_owner_or_server_admin,
     is_vc_mod_member,
 )
+from utils.resolvers import FlexibleMember
 
 if TYPE_CHECKING:
     from database import Database, VcHistoryRecord
@@ -741,7 +742,7 @@ class VcCog(commands.Cog, name="VC"):
     @app_commands.checks.cooldown(1, 10.0, key=lambda i: i.user.id)
     @app_commands.describe(member="Member whose voice channel you want to join.")
     async def vcreq(
-        self, ctx: commands.Context[DhwaniBot], member: discord.Member
+        self, ctx: commands.Context[DhwaniBot], member: FlexibleMember
     ) -> None:
         await self._send_vc_request(ctx, member, mode="req")
 
@@ -754,7 +755,7 @@ class VcCog(commands.Cog, name="VC"):
     @app_commands.checks.cooldown(1, 10.0, key=lambda i: i.user.id)
     @app_commands.describe(member="Member to invite to your voice channel.")
     async def vcinv(
-        self, ctx: commands.Context[DhwaniBot], member: discord.Member
+        self, ctx: commands.Context[DhwaniBot], member: FlexibleMember
     ) -> None:
         await self._send_vc_request(ctx, member, mode="inv")
 
@@ -771,7 +772,7 @@ class VcCog(commands.Cog, name="VC"):
     @app_commands.checks.cooldown(1, 2.0, key=lambda i: i.user.id)
     @app_commands.describe(member="Member to pull into your voice channel.")
     async def vcpull(
-        self, ctx: commands.Context[DhwaniBot], member: discord.Member
+        self, ctx: commands.Context[DhwaniBot], member: FlexibleMember
     ) -> None:
         if not await self._require_management(ctx) or ctx.guild is None:
             return
@@ -823,7 +824,7 @@ class VcCog(commands.Cog, name="VC"):
     async def vcdrag(
         self,
         ctx: commands.Context[DhwaniBot],
-        member: discord.Member,
+        member: FlexibleMember,
         channel: discord.VoiceChannel | discord.StageChannel,
     ) -> None:
         if not await self._require_management(ctx) or ctx.guild is None:
@@ -869,7 +870,7 @@ class VcCog(commands.Cog, name="VC"):
     @app_commands.checks.cooldown(1, 2.0, key=lambda i: i.user.id)
     @app_commands.describe(member="Member whose voice channel you want to move into.")
     async def vcdragme(
-        self, ctx: commands.Context[DhwaniBot], member: discord.Member
+        self, ctx: commands.Context[DhwaniBot], member: FlexibleMember
     ) -> None:
         if not await self._require_vc_mod(ctx) or ctx.guild is None:
             return
@@ -931,7 +932,7 @@ class VcCog(commands.Cog, name="VC"):
     async def vcdc(
         self,
         ctx: commands.Context[DhwaniBot],
-        member: discord.Member,
+        member: FlexibleMember,
         *,
         reason: str = "No reason provided",
     ) -> None:
@@ -994,7 +995,7 @@ class VcCog(commands.Cog, name="VC"):
     async def vcmute(
         self,
         ctx: commands.Context[DhwaniBot],
-        member: discord.Member,
+        member: FlexibleMember,
         duration: str | None = None,
         *,
         reason: str | None = None,
@@ -1070,7 +1071,7 @@ class VcCog(commands.Cog, name="VC"):
     async def vcunmute(
         self,
         ctx: commands.Context[DhwaniBot],
-        member: discord.Member,
+        member: FlexibleMember,
         *,
         reason: str = "No reason provided",
     ) -> None:
@@ -1135,7 +1136,7 @@ class VcCog(commands.Cog, name="VC"):
     async def vcdeaf(
         self,
         ctx: commands.Context[DhwaniBot],
-        member: discord.Member,
+        member: FlexibleMember,
         duration: str | None = None,
         *,
         reason: str | None = None,
@@ -1211,7 +1212,7 @@ class VcCog(commands.Cog, name="VC"):
     async def vcundeaf(
         self,
         ctx: commands.Context[DhwaniBot],
-        member: discord.Member,
+        member: FlexibleMember,
         *,
         reason: str = "No reason provided",
     ) -> None:
@@ -1276,7 +1277,7 @@ class VcCog(commands.Cog, name="VC"):
     async def vcban(
         self,
         ctx: commands.Context[DhwaniBot],
-        member: discord.Member,
+        member: FlexibleMember,
         duration: str | None = None,
         *,
         reason: str | None = None,
@@ -1356,7 +1357,7 @@ class VcCog(commands.Cog, name="VC"):
     async def vcunban(
         self,
         ctx: commands.Context[DhwaniBot],
-        member: discord.Member,
+        member: FlexibleMember,
         *,
         reason: str = "No reason provided",
     ) -> None:
@@ -1399,7 +1400,7 @@ class VcCog(commands.Cog, name="VC"):
     @app_commands.checks.cooldown(1, 2.0, key=lambda i: i.user.id)
     @app_commands.describe(member="Member whose VC punishment history to inspect.")
     async def vchistory(
-        self, ctx: commands.Context[DhwaniBot], member: discord.Member
+        self, ctx: commands.Context[DhwaniBot], member: FlexibleMember
     ) -> None:
         if not await self._require_vc_mod(ctx) or ctx.guild is None:
             return
@@ -1510,7 +1511,7 @@ class VcCog(commands.Cog, name="VC"):
     @commands.guild_only()
     @app_commands.describe(member="Member to VC-bomb.")
     async def vcbomb_group(
-        self, ctx: commands.Context[DhwaniBot], member: discord.Member
+        self, ctx: commands.Context[DhwaniBot], member: FlexibleMember
     ) -> None:
         if not await self._require_admin(ctx) or ctx.guild is None:
             return
@@ -1621,7 +1622,7 @@ class VcCog(commands.Cog, name="VC"):
     )
     @app_commands.describe(member="Member whose VC bomb should be stopped.")
     async def vcbomb_stop(
-        self, ctx: commands.Context[DhwaniBot], member: discord.Member
+        self, ctx: commands.Context[DhwaniBot], member: FlexibleMember
     ) -> None:
         if not await self._require_admin(ctx) or ctx.guild is None:
             return

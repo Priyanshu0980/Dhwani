@@ -10,19 +10,23 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils.embeds import (
+    COLOR_ERROR,
     error_embed,
     info_embed,
+    send_card,
     send_error,
     send_info,
     send_success,
     success_embed,
 )
+from utils.emojis import get_emoji
 from utils.logging_hooks import log_role_action
 from utils.permissions import (
     check_perk_role_safety,
     get_member_mod_role_ids,
     is_management_member,
 )
+from utils.resolvers import FlexibleMember
 
 if TYPE_CHECKING:
     from main import DhwaniBot
@@ -313,21 +317,14 @@ class RolesCog(commands.Cog, name="Roles"):
             target = message.mentions[0]
             if isinstance(target, discord.Member):
                 return target
-            return guild.get_member(target.id)
+            member = guild.get_member(target.id)
+            if member is not None:
+                return member
 
         if not args:
             return None
-        raw_id = args[0].strip("<@!>")
-        if not raw_id.isdigit():
-            return None
-        member_id = int(raw_id)
-        member = guild.get_member(member_id)
-        if member is not None:
-            return member
-        try:
-            return await guild.fetch_member(member_id)
-        except (discord.NotFound, discord.HTTPException):
-            return None
+        raw_query = " ".join(args).strip()
+        return await FlexibleMember.resolve(guild, raw_query)
 
     async def _toggle_role_via_bind(
         self,
@@ -456,9 +453,20 @@ class RolesCog(commands.Cog, name="Roles"):
                 )
                 return
 
-            target_member = await self._resolve_target_member(
-                guild, message, parts[1:]
-            )
+            try:
+                target_member = await self._resolve_target_member(
+                    guild, message, parts[1:]
+                )
+            except commands.MemberNotFound as exc:
+                err_icon = get_emoji("dw_error", guild=guild)
+                await send_card(
+                    message.channel,
+                    title=f"{err_icon} Member Not Found",
+                    description=f"Could not find **{exc.argument}** in this server.",
+                    color=COLOR_ERROR,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
             if target_member is None:
                 await send_error(
                     message.channel,
@@ -496,7 +504,18 @@ class RolesCog(commands.Cog, name="Roles"):
                 )
                 return
 
-        target_member = await self._resolve_target_member(guild, message, parts[1:])
+        try:
+            target_member = await self._resolve_target_member(guild, message, parts[1:])
+        except commands.MemberNotFound as exc:
+            err_icon = get_emoji("dw_error", guild=guild)
+            await send_card(
+                message.channel,
+                title=f"{err_icon} Member Not Found",
+                description=f"Could not find **{exc.argument}** in this server.",
+                color=COLOR_ERROR,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
         if target_member is None:
             await send_error(
                 message.channel,
@@ -545,7 +564,7 @@ class RolesCog(commands.Cog, name="Roles"):
     )
     @app_commands.describe(member="The member to add roles to.")
     async def role_add(
-        self, ctx: commands.Context[DhwaniBot], member: discord.Member
+        self, ctx: commands.Context[DhwaniBot], member: FlexibleMember
     ) -> None:
         await self._open_role_menu(ctx, member, mode="add")
 
@@ -555,7 +574,7 @@ class RolesCog(commands.Cog, name="Roles"):
     )
     @app_commands.describe(member="The member to remove roles from.")
     async def role_remove(
-        self, ctx: commands.Context[DhwaniBot], member: discord.Member
+        self, ctx: commands.Context[DhwaniBot], member: FlexibleMember
     ) -> None:
         await self._open_role_menu(ctx, member, mode="remove")
 

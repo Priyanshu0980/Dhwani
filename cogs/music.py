@@ -32,14 +32,18 @@ except ImportError:  # pragma: no cover - fallback only needed when system ffmpe
 
 from utils.embeds import (
     COLOR_INFO,
+    error_embed,
+    info_embed,
     send_card,
     send_error,
     send_info,
     send_neutral,
     send_success,
+    success_embed,
 )
-from utils.emojis import get_emoji
+from utils.emojis import e, partial_emoji
 from utils.permissions import is_management_member
+from utils.resolvers import FlexibleMember
 
 if TYPE_CHECKING:
     from main import DhwaniBot
@@ -373,13 +377,203 @@ async def _send_now_playing_card(
 
     await send_card(
         channel,
-        title="Now Playing",
+        title=f"{e('dw_music_now_playing')} Now Playing",
         description=description,
         color=COLOR_INFO,
         footer=footer,
         thumbnail_url=track.thumbnail,
         allowed_mentions=discord.AllowedMentions.none(),
     )
+
+
+def _build_skip_vote_description(track_title: str, cast: int, needed: int) -> str:
+    """Format the two-emoji vote-skip status summary and progress bar."""
+    up = e("dw_mus_vote_up")
+    down = e("dw_mus_vote_down")
+    clamped_cast = min(max(0, cast), needed)
+    remaining = max(0, needed - clamped_cast)
+    if needed <= 15:
+        bar = (up * clamped_cast) + (down * remaining)
+    else:
+        slots = 10
+        filled = round((clamped_cast / needed) * slots)
+        bar = (up * filled) + (down * (slots - filled))
+    return (
+        f"Voting to skip **{track_title}**\n"
+        f"{up} **{clamped_cast}** Skip  •  {down} **{remaining}** Needed  (`{clamped_cast}/{needed}`)\n"
+        f"{bar}"
+    )
+
+
+class SkipVoteView(discord.ui.View):
+    """Interactive two-button vote-skip panel (Vote Skip / Keep Track)."""
+
+    def __init__(
+        self,
+        *,
+        cog: MusicCog,
+        guild_id: int,
+        track: Track,
+        vc_channel_id: int,
+    ) -> None:
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.guild_id = guild_id
+        self.track = track
+        self.vc_channel_id = vc_channel_id
+        self.message: discord.Message | None = None
+
+        vote_btn = discord.ui.Button(
+            label="Vote Skip",
+            style=discord.ButtonStyle.primary,
+            emoji=partial_emoji("dw_mus_vote_up"),
+        )
+        vote_btn.callback = self._on_vote_skip  # type: ignore[method-assign]
+
+        keep_btn = discord.ui.Button(
+            label="Keep Track",
+            style=discord.ButtonStyle.secondary,
+            emoji=partial_emoji("dw_mus_vote_down"),
+        )
+        keep_btn.callback = self._on_keep_track  # type: ignore[method-assign]
+
+        self.add_item(vote_btn)
+        self.add_item(keep_btn)
+
+    def _disable_all(self) -> None:
+        for child in self.children:
+            if isinstance(child, discord.ui.Button):
+                child.disabled = True
+
+    async def on_timeout(self) -> None:
+        self._disable_all()
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
+
+    async def _validate_interaction(
+        self, interaction: discord.Interaction
+    ) -> tuple[discord.Guild, discord.VoiceClient, GuildMusicState, int] | None:
+        guild = interaction.guild
+        vc = guild.voice_client if guild else None
+        if (
+            guild is None
+            or guild.id != self.guild_id
+            or not isinstance(vc, discord.VoiceClient)
+            or not vc.is_connected()
+            or vc.channel is None
+        ):
+            self._disable_all()
+            self.stop()
+            await interaction.response.edit_message(view=self)
+            return None
+
+        state = self.cog._get_state(guild.id)
+        if state.current is not self.track or (not vc.is_playing() and not vc.is_paused()):
+            self._disable_all()
+            self.stop()
+            await interaction.response.edit_message(view=self)
+            return None
+
+        member = interaction.user
+        if (
+            not isinstance(member, discord.Member)
+            or member.bot
+            or member.voice is None
+            or member.voice.channel is None
+            or member.voice.channel.id != vc.channel.id
+        ):
+            await interaction.response.send_message(
+                embed=error_embed(
+                    f"{e('dw_error')} Not in Same VC",
+                    f"Join {vc.channel.mention} to vote on skipping tracks.",
+                ),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return None
+
+        humans = [m for m in vc.channel.members if not m.bot]
+        needed = max(1, (len(humans) // 2) + 1)
+        return guild, vc, state, needed
+
+    async def _on_vote_skip(self, interaction: discord.Interaction) -> None:
+        validated = await self._validate_interaction(interaction)
+        if validated is None:
+            return
+        guild, vc, state, needed = validated
+        user_id = interaction.user.id
+
+        if user_id in state.skip_votes:
+            await interaction.response.send_message(
+                embed=info_embed(
+                    f"{e('dw_mus_vote_up')} Already Voted",
+                    f"You already voted to skip (`{len(state.skip_votes)}/{needed}` votes).",
+                ),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        state.skip_votes.add(user_id)
+        if len(state.skip_votes) >= needed:
+            state.skipping = True
+            state.skip_votes.clear()
+            vc.stop()
+            self.cog._terminate_ytdlp_process(
+                state.ytdlp_proc, state=state, close_stdout=False
+            )
+            self._disable_all()
+            self.stop()
+            await interaction.response.edit_message(
+                embed=success_embed(
+                    f"{e('dw_mus_vote_up')} Vote Skip Passed",
+                    f"Reached **{needed}/{needed}** votes — skipped **{self.track.title}**.",
+                ),
+                view=self,
+            )
+            return
+
+        await interaction.response.edit_message(
+            embed=info_embed(
+                f"{e('dw_mus_vote_up')} Vote to Skip",
+                _build_skip_vote_description(
+                    self.track.title, len(state.skip_votes), needed
+                ),
+            ),
+            view=self,
+        )
+
+    async def _on_keep_track(self, interaction: discord.Interaction) -> None:
+        validated = await self._validate_interaction(interaction)
+        if validated is None:
+            return
+        _, _, state, needed = validated
+        user_id = interaction.user.id
+
+        if user_id not in state.skip_votes:
+            await interaction.response.send_message(
+                embed=info_embed(
+                    f"{e('dw_mus_vote_down')} Keeping Track",
+                    f"No skip vote recorded from you (**{len(state.skip_votes)}/{needed}** to skip).",
+                ),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        state.skip_votes.discard(user_id)
+        await interaction.response.edit_message(
+            embed=info_embed(
+                f"{e('dw_mus_vote_up')} Vote to Skip",
+                _build_skip_vote_description(
+                    self.track.title, len(state.skip_votes), needed
+                ),
+            ),
+            view=self,
+        )
 
 
 class MusicCog(commands.Cog, name="Music"):
@@ -540,7 +734,7 @@ class MusicCog(commands.Cog, name="Music"):
                     try:
                         await send_neutral(
                             channel,
-                            "Disconnected",
+                            f"{e('dw_music_dc')} Disconnected",
                             f"Dhwani left the voice channel after {timeout // 60} minutes of inactivity.",
                         )
                     except discord.HTTPException:
@@ -1874,10 +2068,11 @@ class MusicCog(commands.Cog, name="Music"):
             if state.is_247
             else f"Dhwani will disconnect after **{INACTIVITY_TIMEOUT_SECONDS // 60} minutes** of inactivity."
         )
-        owner_icon = get_emoji("mus_owner", guild=ctx.guild)
+        owner_icon = e("dw_music_owner")
+        join_icon = e("dw_music_join")
         await send_success(
             ctx,
-            "Joined Voice Channel",
+            f"{join_icon} Joined Voice Channel",
             f"Connected to {vc.channel.mention}.\n{owner_icon} Session Owner: <@{state.session_owner_id}>\n{suffix}",
         )
 
@@ -1888,7 +2083,7 @@ class MusicCog(commands.Cog, name="Music"):
     @commands.guild_only()
     @app_commands.describe(member="Member in Dhwani's voice channel to receive ownership.")
     async def transfer_owner_cmd(
-        self, ctx: commands.Context[DhwaniBot], member: discord.Member
+        self, ctx: commands.Context[DhwaniBot], member: FlexibleMember
     ) -> None:
         """Transfer Dhwani VC session ownership to another listener in the same VC."""
         if ctx.guild is None or not isinstance(ctx.author, discord.Member):
@@ -1937,7 +2132,7 @@ class MusicCog(commands.Cog, name="Music"):
             return
 
         state.session_owner_id = member.id
-        owner_icon = get_emoji("mus_owner", guild=ctx.guild)
+        owner_icon = e("dw_music_owner")
         await send_success(
             ctx,
             f"{owner_icon} Session Ownership Transferred",
@@ -1964,7 +2159,7 @@ class MusicCog(commands.Cog, name="Music"):
 
         state = self._get_state(guild.id)
         await self._disconnect_and_reset(guild, vc, state)
-        dc_icon = get_emoji("mus_dc", guild=guild)
+        dc_icon = e("dw_music_dc")
         await send_success(
             ctx,
             f"{dc_icon} Disconnected",
@@ -1996,11 +2191,12 @@ class MusicCog(commands.Cog, name="Music"):
                 return
 
         state.is_247 = not state.is_247
+        icon_247 = e("dw_music_247")
         if state.is_247:
             self._cancel_inactivity_timer(state)
             await send_neutral(
                 ctx,
-                "24/7 Mode Enabled",
+                f"{icon_247} 24/7 Mode Enabled",
                 "Session **24/7 mode** is **ON** — Dhwani will stay connected until disconnected or stopped.",
             )
         else:
@@ -2008,7 +2204,7 @@ class MusicCog(commands.Cog, name="Music"):
                 await self._schedule_inactivity_disconnect(ctx.guild.id)
             await send_neutral(
                 ctx,
-                "24/7 Mode Disabled",
+                f"{icon_247} 24/7 Mode Disabled",
                 f"Session **24/7 mode** is **OFF** — 5-minute inactivity auto-disconnect is active for **{ctx.guild.name}**.",
             )
 
@@ -2073,9 +2269,11 @@ class MusicCog(commands.Cog, name="Music"):
         else:
             msg = f"Added **{len(added)}** tracks to the queue."
 
+        title_icon = e("dw_music_play") if is_idle else e("dw_music_add")
+        title_label = "Starting Playback" if is_idle else "Added to Queue"
         await send_success(
             ctx,
-            "Starting Playback" if is_idle else "Added to Queue",
+            f"{title_icon} {title_label}",
             msg,
             footer=footer,
         )
@@ -2103,7 +2301,7 @@ class MusicCog(commands.Cog, name="Music"):
             state.paused_at = time.monotonic()
         await self._schedule_inactivity_disconnect(guild.id)
         await self._sync_presence(None)
-        await send_neutral(ctx, "Paused", "Paused playback.")
+        await send_neutral(ctx, f"{e('dw_music_pause')} Paused", "Paused playback.")
 
     @commands.hybrid_command(name="resume", description="Resume the paused track.")
     @commands.guild_only()
@@ -2124,7 +2322,7 @@ class MusicCog(commands.Cog, name="Music"):
         self._cancel_inactivity_timer(state)
         vc.resume()
         await self._sync_presence(state.current)
-        await send_success(ctx, "Resumed", "Resumed playback.")
+        await send_success(ctx, f"{e('dw_music_resume')} Resumed", "Resumed playback.")
 
     @commands.hybrid_command(
         name="skip",
@@ -2171,22 +2369,21 @@ class MusicCog(commands.Cog, name="Music"):
 
         if state.session_owner_id is not None and ctx.author.id == state.session_owner_id:
             _trigger_skip()
-            owner_icon = get_emoji("mus_owner", guild=guild)
             await send_neutral(
                 ctx,
-                f"{owner_icon} Track Skipped",
-                f"Skipped **{skipped_title}**.",
+                f"{e('dw_music_skip')} Track Skipped",
+                f"{e('dw_music_owner')} Skipped **{skipped_title}**.",
             )
             return
 
         humans = [m for m in vc.channel.members if not m.bot]
-        needed = (len(humans) // 2) + 1
-        vote_icon = get_emoji("mus_vote", guild=guild)
+        needed = max(1, (len(humans) // 2) + 1)
+        up_icon = e("dw_mus_vote_up")
 
         if ctx.author.id in state.skip_votes:
             await send_neutral(
                 ctx,
-                f"{vote_icon} Already Voted",
+                f"{up_icon} Already Voted",
                 f"You already voted to skip (**{len(state.skip_votes)}/{needed}** votes).",
             )
             return
@@ -2196,16 +2393,29 @@ class MusicCog(commands.Cog, name="Music"):
             _trigger_skip()
             await send_success(
                 ctx,
-                f"{vote_icon} Vote Skip Passed",
+                f"{up_icon} Vote Skip Passed",
                 f"Reached **{needed}/{needed}** votes — skipped **{skipped_title}**.",
             )
             return
 
-        await send_info(
-            ctx,
-            f"{vote_icon} Vote to Skip",
-            f"**{len(state.skip_votes)}/{needed}** votes to skip **{skipped_title}**.",
+        assert state.current is not None and vc.channel is not None
+        vote_view = SkipVoteView(
+            cog=self,
+            guild_id=guild.id,
+            track=state.current,
+            vc_channel_id=vc.channel.id,
         )
+        sent = await send_card(
+            ctx,
+            title=f"{up_icon} Vote to Skip",
+            description=_build_skip_vote_description(
+                skipped_title, len(state.skip_votes), needed
+            ),
+            color=COLOR_INFO,
+            view=vote_view,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        vote_view.message = sent
 
     @commands.hybrid_command(
         name="loop",
@@ -2241,7 +2451,7 @@ class MusicCog(commands.Cog, name="Music"):
         if clean not in mode_map:
             await send_info(
                 ctx,
-                "Loop Modes",
+                f"{e('dw_music_loop_queue')} Loop Modes",
                 (
                     "Choose a valid loop mode:\n"
                     "• `track` (`t`) — Loop the current track\n"
@@ -2257,21 +2467,19 @@ class MusicCog(commands.Cog, name="Music"):
         if chosen is None:
             await send_neutral(
                 ctx,
-                "Loop Reset",
+                f"{e('dw_music_loop_reset')} Loop Reset",
                 "Looping is now **OFF**.",
             )
         elif chosen == "track":
-            icon = get_emoji("mus_loop_track", guild=ctx.guild)
             await send_success(
                 ctx,
-                f"{icon} Loop Enabled (Track)",
+                f"{e('dw_music_loop_track')} Loop Enabled (Track)",
                 "Current track will repeat until reset or skipped.",
             )
         else:
-            icon = get_emoji("mus_loop_queue", guild=ctx.guild)
             await send_success(
                 ctx,
-                f"{icon} Loop Enabled (Queue)",
+                f"{e('dw_music_loop_queue')} Loop Enabled (Queue)",
                 "Finished tracks will be re-added to the end of the queue.",
             )
 
@@ -2302,7 +2510,7 @@ class MusicCog(commands.Cog, name="Music"):
 
         await send_success(
             ctx,
-            "Queue Shuffled",
+            f"{e('dw_music_shuffle')} Queue Shuffled",
             f"Shuffled **{count}** upcoming track(s) in **{ctx.guild.name}**.",
         )
 
@@ -2314,10 +2522,11 @@ class MusicCog(commands.Cog, name="Music"):
             return
         state = self._get_state(ctx.guild.id)
 
+        queue_icon = e("dw_music_queue")
         if state.current is None and not state.queue:
             await send_info(
                 ctx,
-                "Queue Empty",
+                f"{queue_icon} Queue Empty",
                 f"The queue is currently empty.\n**Loop:** {_format_loop_label(state.loop_mode)}",
             )
             return
@@ -2348,7 +2557,7 @@ class MusicCog(commands.Cog, name="Music"):
 
         await send_info(
             ctx,
-            f"{ctx.guild.name} Music Queue",
+            f"{queue_icon} {ctx.guild.name} Music Queue",
             "",
             fields=fields,
         )
@@ -2373,7 +2582,7 @@ class MusicCog(commands.Cog, name="Music"):
         await self._disconnect_and_reset(guild, vc, state)
         await send_success(
             ctx,
-            "Stopped",
+            f"{e('dw_music_stop')} Stopped",
             "Stopped playback, cleared the queue, and disconnected.",
         )
 
@@ -2461,18 +2670,19 @@ class MusicCog(commands.Cog, name="Music"):
         if index == 1:
             self._schedule_prefetch(ctx.guild.id)
 
+        add_icon = e("dw_music_add")
         if len(added) == 1:
             msg, footer = _format_track_card_content(added[0])
             await send_success(
                 ctx,
-                f"Inserted at Position #{index}",
+                f"{add_icon} Inserted at Position #{index}",
                 msg,
                 footer=footer,
             )
         else:
             await send_success(
                 ctx,
-                f"Inserted at Position #{index}",
+                f"{add_icon} Inserted at Position #{index}",
                 f"Inserted **{len(added)}** tracks starting at position `#{index}`.",
             )
 
@@ -2502,7 +2712,7 @@ class MusicCog(commands.Cog, name="Music"):
         msg, footer = _format_track_card_content(removed)
         await send_success(
             ctx,
-            f"Removed Track (#{index})",
+            f"{e('dw_music_remove')} Removed Track (#{index})",
             msg,
             footer=footer,
         )
@@ -2522,7 +2732,7 @@ class MusicCog(commands.Cog, name="Music"):
             state.queue.clear()
             self._cancel_prefetch(state)
 
-        icon = get_emoji("mus_clear", guild=ctx.guild)
+        icon = e("dw_music_clear")
         if cleared == 0:
             await send_neutral(
                 ctx,
@@ -2547,7 +2757,7 @@ class MusicCog(commands.Cog, name="Music"):
             return
         state = self._get_state(ctx.guild.id)
         state.autoplay = not state.autoplay
-        icon = get_emoji("mus_autoplay", guild=ctx.guild)
+        icon = e("dw_music_autoplay")
         if state.autoplay:
             await send_success(
                 ctx,
@@ -2584,7 +2794,7 @@ class MusicCog(commands.Cog, name="Music"):
         if ctx.guild is None:
             return
         state = self._get_state(ctx.guild.id)
-        icon = get_emoji("mus_filter", guild=ctx.guild)
+        icon = e("dw_music_filter")
         clean_mode = (mode or "").strip().lower()
         valid_modes = {"8d", "lofi", "slowmo", "reset"}
         if clean_mode not in valid_modes:

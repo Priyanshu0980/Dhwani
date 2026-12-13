@@ -10,8 +10,10 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils.embeds import send_error, send_info, send_success
+from utils.emojis import e, sync_application_emojis
 from utils.logging_hooks import log_nick_action
 from utils.permissions import is_any_mod_member, is_server_or_bot_owner
+from utils.resolvers import StrictMember, extract_explicit_member_id
 
 if TYPE_CHECKING:
     from main import DhwaniBot
@@ -156,24 +158,9 @@ class UtilityCog(commands.Cog, name="Utility"):
         nickname_part: str | None = raw
 
         # Detect explicit @mention or numeric member ID as the first argument.
-        stripped_id = first_token.strip("<@!>")
-        if stripped_id.isdigit() and (
-            first_token.startswith("<@") or len(stripped_id) >= 15
-        ):
-            member_id = int(stripped_id)
-            target = ctx.guild.get_member(member_id)
-            if target is None:
-                try:
-                    target = await ctx.guild.fetch_member(member_id)
-                except (discord.NotFound, discord.HTTPException):
-                    target = None
-            if target is None:
-                await send_error(
-                    ctx,
-                    "Member Not Found",
-                    "Could not find that member in this server.",
-                )
-                return
+        explicit_id = extract_explicit_member_id(first_token)
+        if explicit_id is not None:
+            target = await StrictMember.resolve(ctx.guild, first_token)
             nickname_part = parts[1] if len(parts) > 1 else None
         else:
             target = ctx.author
@@ -192,7 +179,7 @@ class UtilityCog(commands.Cog, name="Utility"):
     async def nick_slash(
         self,
         interaction: discord.Interaction,
-        member: discord.Member | None = None,
+        member: StrictMember = None,  # type: ignore[assignment]
         nickname: str | None = None,
     ) -> None:
         if interaction.guild is None or not isinstance(interaction.user, discord.Member):
@@ -221,7 +208,7 @@ class UtilityCog(commands.Cog, name="Utility"):
     async def avatar_cmd(
         self,
         ctx: commands.Context[DhwaniBot],
-        user: discord.User | None = None,
+        user: StrictMember = None,  # type: ignore[assignment]
     ) -> None:
         target = user or ctx.author
         asset = (target.avatar or target.default_avatar).with_size(1024)
@@ -240,7 +227,7 @@ class UtilityCog(commands.Cog, name="Utility"):
     async def banner_cmd(
         self,
         ctx: commands.Context[DhwaniBot],
-        user: discord.User | None = None,
+        user: StrictMember = None,  # type: ignore[assignment]
     ) -> None:
         target = user or ctx.author
         try:
@@ -279,7 +266,7 @@ class UtilityCog(commands.Cog, name="Utility"):
     async def server_avatar_cmd(
         self,
         ctx: commands.Context[DhwaniBot],
-        member: discord.Member | None = None,
+        member: StrictMember = None,  # type: ignore[assignment]
     ) -> None:
         if ctx.guild is None:
             return
@@ -318,7 +305,7 @@ class UtilityCog(commands.Cog, name="Utility"):
     async def server_banner_cmd(
         self,
         ctx: commands.Context[DhwaniBot],
-        member: discord.Member | None = None,
+        member: StrictMember = None,  # type: ignore[assignment]
     ) -> None:
         if ctx.guild is None:
             return
@@ -348,6 +335,29 @@ class UtilityCog(commands.Cog, name="Utility"):
             f"Server Banner — {target.display_name}",
             f"[Open High-Res (1024px)]({url})",
             image_url=url,
+        )
+
+    @commands.command(
+        name="syncemojis",
+        description="Re-sync Dhwani's dw_* Discord Application Emojis without restarting.",
+    )
+    @commands.is_owner()
+    async def sync_emojis_cmd(self, ctx: commands.Context[DhwaniBot]) -> None:
+        """Reload all dw_* application emojis into the live cache (Bot Owner only)."""
+        try:
+            count = await sync_application_emojis(ctx.bot)
+        except discord.HTTPException as exc:
+            await send_error(
+                ctx,
+                f"{e('dw_error')} Emoji Sync Failed",
+                f"Could not fetch application emojis from Discord: {exc}",
+            )
+            return
+
+        await send_success(
+            ctx,
+            f"{e('dw_success')} Application Emojis Synced",
+            f"Active `dw_*` application emojis cached: **{count}**.",
         )
 
 

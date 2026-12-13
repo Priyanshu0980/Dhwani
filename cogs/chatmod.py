@@ -26,6 +26,7 @@ from utils.permissions import (
     is_management_member,
     is_owner_or_server_admin,
 )
+from utils.resolvers import FlexibleMember, StrictMember, extract_explicit_member_id
 
 if TYPE_CHECKING:
     from database import CaseRecord, ChatHistoryRecord, ChatWarningRecord
@@ -732,7 +733,7 @@ class ChatModCog(commands.Cog, name="ChatMod"):
     async def warn(
         self,
         ctx: commands.Context[DhwaniBot],
-        member: discord.Member,
+        member: FlexibleMember,
         *,
         reason: str | None = None,
     ) -> None:
@@ -849,7 +850,7 @@ class ChatModCog(commands.Cog, name="ChatMod"):
     async def unwarn(
         self,
         ctx: commands.Context[DhwaniBot],
-        member: discord.Member,
+        member: FlexibleMember,
         warn_id: str,
     ) -> None:
         if not await self._require_chat_mod(ctx) or ctx.guild is None:
@@ -915,25 +916,29 @@ class ChatModCog(commands.Cog, name="ChatMod"):
         description="View a member's active warnings.",
     )
     @commands.guild_only()
-    @app_commands.describe(member="Member whose active warnings to inspect.")
+    @app_commands.describe(member="Member whose active warnings to inspect (defaults to yourself).")
     async def warnings(
-        self, ctx: commands.Context[DhwaniBot], member: discord.Member
+        self,
+        ctx: commands.Context[DhwaniBot],
+        member: StrictMember = None,  # type: ignore[assignment]
     ) -> None:
         if not await self._require_chat_mod(ctx) or ctx.guild is None:
             return
+        target = member or ctx.author
+        assert isinstance(target, discord.Member)
 
         records = await self.bot.db.get_active_chat_warnings(
-            ctx.guild.id, member.id, limit=150
+            ctx.guild.id, target.id, limit=150
         )
         if not records:
             await send_info(
                 ctx,
-                f"Active Warnings — {member.display_name}",
-                f"{member.mention} has no active warnings in **{ctx.guild.name}**.",
+                f"Active Warnings — {target.display_name}",
+                f"{target.mention} has no active warnings in **{ctx.guild.name}**.",
             )
             return
 
-        title = f"Active Warnings — {member.display_name}"
+        title = f"Active Warnings — {target.display_name}"
         if len(records) <= CHAT_MOD_PER_PAGE:
             await send_info(
                 ctx,
@@ -974,7 +979,7 @@ class ChatModCog(commands.Cog, name="ChatMod"):
     async def mute(
         self,
         ctx: commands.Context[DhwaniBot],
-        member: discord.Member,
+        member: FlexibleMember,
         duration: str | None = None,
         *,
         reason: str | None = None,
@@ -1085,7 +1090,7 @@ class ChatModCog(commands.Cog, name="ChatMod"):
     async def unmute(
         self,
         ctx: commands.Context[DhwaniBot],
-        member: discord.Member,
+        member: FlexibleMember,
         *,
         reason: str = DEFAULT_REASON,
     ) -> None:
@@ -1171,7 +1176,7 @@ class ChatModCog(commands.Cog, name="ChatMod"):
     async def jail(
         self,
         ctx: commands.Context[DhwaniBot],
-        member: discord.Member,
+        member: FlexibleMember,
         duration: str | None = None,
         *,
         reason: str | None = None,
@@ -1237,7 +1242,7 @@ class ChatModCog(commands.Cog, name="ChatMod"):
     async def unjail(
         self,
         ctx: commands.Context[DhwaniBot],
-        member: discord.Member,
+        member: FlexibleMember,
         *,
         reason: str = DEFAULT_REASON,
     ) -> None:
@@ -1345,11 +1350,11 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 purge_amount = int(raw_target)
             else:
                 try:
-                    target_member = await commands.MemberConverter().convert(
-                        ctx, raw_target
-                    )
-                except commands.BadArgument:
+                    target_member = await StrictMember().convert(ctx, raw_target)
+                except commands.MemberNotFound:
                     _reset_cooldown()
+                    if amount is not None or extract_explicit_member_id(raw_target) is not None:
+                        raise
                     await send_error(
                         ctx,
                         "Invalid Purge Target",
@@ -1479,7 +1484,7 @@ class ChatModCog(commands.Cog, name="ChatMod"):
     @commands.guild_only()
     @app_commands.describe(member="Member whose chat punishment history to inspect.")
     async def chathistory(
-        self, ctx: commands.Context[DhwaniBot], member: discord.Member
+        self, ctx: commands.Context[DhwaniBot], member: FlexibleMember
     ) -> None:
         if not await self._require_chat_mod(ctx) or ctx.guild is None:
             return
@@ -1524,28 +1529,32 @@ class ChatModCog(commands.Cog, name="ChatMod"):
         description="Inspect unified Chat & VC moderation cases for a member (Management+).",
     )
     @commands.guild_only()
-    @app_commands.describe(member="Member whose received and issued cases to inspect.")
+    @app_commands.describe(member="Member whose received and issued cases to inspect (defaults to yourself).")
     async def cases(
-        self, ctx: commands.Context[DhwaniBot], member: discord.Member
+        self,
+        ctx: commands.Context[DhwaniBot],
+        member: StrictMember = None,  # type: ignore[assignment]
     ) -> None:
         if not await self._require_management(ctx) or ctx.guild is None:
             return
+        target = member or ctx.author
+        assert isinstance(target, discord.Member)
 
         all_cases = await self.bot.db.get_user_cases(
-            ctx.guild.id, member.id, role_filter="all", limit=150
+            ctx.guild.id, target.id, role_filter="all", limit=150
         )
         if not all_cases:
             await send_info(
                 ctx,
-                f"Cases — {member.display_name}",
-                f"No moderation cases found involving {member.mention} in **{ctx.guild.name}**.",
+                f"Cases — {target.display_name}",
+                f"No moderation cases found involving {target.mention} in **{ctx.guild.name}**.",
             )
             return
 
         view = CasesPaginationView(
             invoker_id=ctx.author.id,
-            member_id=member.id,
-            member_display_name=member.display_name,
+            member_id=target.id,
+            member_display_name=target.display_name,
             guild_id=ctx.guild.id,
             all_cases=all_cases,
         )
