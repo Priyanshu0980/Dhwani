@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
@@ -70,6 +71,7 @@ EMOJI_FALLBACKS: dict[str, str] = {
     "dw_tempvoice_join": "📥",
     "dw_tempvoice_leave": "📤",
     # Help & module categories
+    "dw_module_setup": "🛠️",
     "dw_module_config": "⚙️",
     "dw_module_roles": "🎭",
     "dw_module_chatmod": "🛡️",
@@ -134,7 +136,13 @@ _KEY_ALIASES: dict[str, str] = {
 # Live cache of Application Emojis starting with "dw_" (name -> "<:name:id>" / "<a:name:id>").
 APP_EMOJIS: dict[str, str] = {}
 APP_EMOJI_OBJECTS: dict[str, discord.Emoji] = {}
+_HAS_SYNCED_ONCE: bool = False
 _SYNC_HOOKS: list[Callable[[], None]] = []
+
+
+def has_synced_application_emojis() -> bool:
+    """Return True once ``sync_application_emojis`` has completed at least once."""
+    return _HAS_SYNCED_ONCE
 
 
 def register_emoji_sync_hook(callback: Callable[[], None]) -> None:
@@ -155,6 +163,7 @@ def _canonical_key(key: str) -> str:
 
 async def sync_application_emojis(bot: commands.Bot) -> int:
     """Fetch Discord Application Emojis and cache every ``dw_*`` entry cleanly."""
+    global _HAS_SYNCED_ONCE
     fetched = await bot.fetch_application_emojis()
     synced: dict[str, str] = {}
     synced_objects: dict[str, discord.Emoji] = {}
@@ -167,6 +176,7 @@ async def sync_application_emojis(bot: commands.Bot) -> int:
     APP_EMOJIS.update(synced)
     APP_EMOJI_OBJECTS.clear()
     APP_EMOJI_OBJECTS.update(synced_objects)
+    _HAS_SYNCED_ONCE = True
     for hook in _SYNC_HOOKS:
         try:
             hook()
@@ -188,6 +198,10 @@ def e(key: str, default: str = "") -> str:
 def partial_emoji(key: str) -> discord.PartialEmoji | str:
     """Return a ``discord.PartialEmoji`` for UI buttons/selects, or Unicode fallback string."""
     raw = e(key)
+    match = re.fullmatch(r"<(a?):([A-Za-z0-9_~]+):(\d+)>", raw)
+    if match:
+        animated_flag, name, eid = match.groups()
+        return discord.PartialEmoji(name=name, id=int(eid), animated=bool(animated_flag))
     if raw.startswith("<") and raw.endswith(">"):
         return discord.PartialEmoji.from_str(raw)
     return raw

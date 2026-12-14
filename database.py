@@ -226,6 +226,7 @@ class ActiveTempVc:
     owner_id: int
     creator_channel_id: int | None = None
     waiting_channel_id: int | None = None
+    interface_msg_id: int | None = None
     chat_enabled: bool = True
     privacy_mode: str = "unlock"
     is_locked: bool = False
@@ -511,6 +512,7 @@ class Database:
                 owner_id           INTEGER NOT NULL,
                 creator_channel_id INTEGER DEFAULT NULL,
                 waiting_channel_id INTEGER DEFAULT NULL,
+                interface_msg_id   INTEGER DEFAULT NULL,
                 chat_enabled       INTEGER NOT NULL DEFAULT 1,
                 privacy_mode       TEXT NOT NULL DEFAULT 'unlock',
                 is_locked          INTEGER NOT NULL DEFAULT 0,
@@ -664,6 +666,7 @@ class Database:
             active_tvc_cols = {row[1] for row in await cursor.fetchall()}
         for col_name, col_def in (
             ("creator_channel_id", "INTEGER DEFAULT NULL"),
+            ("interface_msg_id", "INTEGER DEFAULT NULL"),
             ("is_locked", "INTEGER NOT NULL DEFAULT 0"),
             ("is_hidden", "INTEGER NOT NULL DEFAULT 0"),
             ("trusted_users", "TEXT NOT NULL DEFAULT '[]'"),
@@ -2269,6 +2272,7 @@ class Database:
                 owner_id           INTEGER NOT NULL,
                 creator_channel_id INTEGER DEFAULT NULL,
                 waiting_channel_id INTEGER DEFAULT NULL,
+                interface_msg_id   INTEGER DEFAULT NULL,
                 chat_enabled       INTEGER NOT NULL DEFAULT 1,
                 privacy_mode       TEXT NOT NULL DEFAULT 'unlock',
                 is_locked          INTEGER NOT NULL DEFAULT 0,
@@ -2631,17 +2635,18 @@ class Database:
             owner_id=int(row[2]),
             creator_channel_id=int(row[3]) if row[3] is not None else None,
             waiting_channel_id=int(row[4]) if row[4] is not None else None,
-            chat_enabled=bool(row[5]),
-            privacy_mode=str(row[6] or "unlock"),
-            is_locked=bool(row[7]),
-            is_hidden=bool(row[8]),
-            trusted_users=cls._decode_id_tuple(row[9]),
-            blocked_users=cls._decode_id_tuple(row[10]),
-            created_at=int(row[11] or 0),
+            interface_msg_id=int(row[5]) if row[5] is not None else None,
+            chat_enabled=bool(row[6]),
+            privacy_mode=str(row[7] or "unlock"),
+            is_locked=bool(row[8]),
+            is_hidden=bool(row[9]),
+            trusted_users=cls._decode_id_tuple(row[10]),
+            blocked_users=cls._decode_id_tuple(row[11]),
+            created_at=int(row[12] or 0),
         )
 
     _ACTIVE_TVC_COLS = (
-        "channel_id, guild_id, owner_id, creator_channel_id, waiting_channel_id, "
+        "channel_id, guild_id, owner_id, creator_channel_id, waiting_channel_id, interface_msg_id, "
         "chat_enabled, privacy_mode, is_locked, is_hidden, trusted_users, blocked_users, created_at"
     )
 
@@ -2724,6 +2729,7 @@ class Database:
         owner_id: int,
         creator_channel_id: int | None = None,
         waiting_channel_id: int | None = None,
+        interface_msg_id: int | None = None,
         chat_enabled: bool = True,
         privacy_mode: str = "unlock",
         is_locked: bool = False,
@@ -2739,13 +2745,15 @@ class Database:
             """
             INSERT INTO active_tempvcs (
                 channel_id, guild_id, owner_id, creator_channel_id, waiting_channel_id,
-                chat_enabled, privacy_mode, is_locked, is_hidden, trusted_users, blocked_users, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                interface_msg_id, chat_enabled, privacy_mode, is_locked, is_hidden,
+                trusted_users, blocked_users, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(channel_id) DO UPDATE SET
                 guild_id           = excluded.guild_id,
                 owner_id           = excluded.owner_id,
                 creator_channel_id = excluded.creator_channel_id,
                 waiting_channel_id = excluded.waiting_channel_id,
+                interface_msg_id   = excluded.interface_msg_id,
                 chat_enabled       = excluded.chat_enabled,
                 privacy_mode       = excluded.privacy_mode,
                 is_locked          = excluded.is_locked,
@@ -2760,6 +2768,7 @@ class Database:
                 owner_id,
                 creator_channel_id,
                 waiting_channel_id,
+                interface_msg_id,
                 1 if chat_enabled else 0,
                 privacy_mode,
                 1 if is_locked else 0,
@@ -2777,6 +2786,7 @@ class Database:
             owner_id=owner_id,
             creator_channel_id=creator_channel_id,
             waiting_channel_id=waiting_channel_id,
+            interface_msg_id=interface_msg_id,
             chat_enabled=chat_enabled,
             privacy_mode=privacy_mode,
             is_locked=is_locked,
@@ -2792,6 +2802,7 @@ class Database:
         *,
         owner_id: int | object = _UNSET,
         waiting_channel_id: int | None | object = _UNSET,
+        interface_msg_id: int | None | object = _UNSET,
         chat_enabled: bool | object = _UNSET,
         privacy_mode: str | object = _UNSET,
         is_locked: bool | object = _UNSET,
@@ -2807,6 +2818,11 @@ class Database:
             existing.waiting_channel_id
             if waiting_channel_id is _UNSET
             else waiting_channel_id
+        )
+        new_iface_msg = (
+            existing.interface_msg_id
+            if interface_msg_id is _UNSET
+            else interface_msg_id
         )
         new_chat = existing.chat_enabled if chat_enabled is _UNSET else bool(chat_enabled)
         new_privacy = (
@@ -2827,13 +2843,15 @@ class Database:
         await self.conn.execute(
             """
             UPDATE active_tempvcs
-            SET owner_id = ?, waiting_channel_id = ?, chat_enabled = ?, privacy_mode = ?,
-                is_locked = ?, is_hidden = ?, trusted_users = ?, blocked_users = ?
+            SET owner_id = ?, waiting_channel_id = ?, interface_msg_id = ?,
+                chat_enabled = ?, privacy_mode = ?, is_locked = ?, is_hidden = ?,
+                trusted_users = ?, blocked_users = ?
             WHERE channel_id = ?
             """,
             (
                 new_owner,
                 new_waiting,
+                new_iface_msg,
                 1 if new_chat else 0,
                 new_privacy,
                 1 if new_locked else 0,
@@ -2851,6 +2869,7 @@ class Database:
             owner_id=new_owner,
             creator_channel_id=existing.creator_channel_id,
             waiting_channel_id=int(new_waiting) if new_waiting is not None else None,  # type: ignore[arg-type]
+            interface_msg_id=int(new_iface_msg) if new_iface_msg is not None else None,  # type: ignore[arg-type]
             chat_enabled=new_chat,
             privacy_mode=new_privacy,
             is_locked=new_locked,

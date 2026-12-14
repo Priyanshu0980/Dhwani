@@ -12,10 +12,10 @@ from discord.ext import commands
 
 from cogs.tempvoice import (
     MAX_CREATORS_PER_GUILD,
+    TempVoiceSetupView,
     apply_interface_channel_permissions,
     apply_log_channel_permissions,
     post_or_refresh_interface_panel,
-    run_idempotent_tempvc_setup,
 )
 from utils.embeds import (
     error_embed,
@@ -1251,13 +1251,17 @@ class ConfigCog(commands.Cog, name="Config"):
             )
             return
 
-        ok, msg = await run_idempotent_tempvc_setup(
-            self.bot, ctx.guild, actor=ctx.author
+        view = TempVoiceSetupView(self.bot, owner_id=ctx.author.id)
+        sent = await ctx.send(
+            embed=info_embed(
+                f"{e('dw_tempvoice_hub')} TempVoice Setup",
+                "Choose **Auto Setup** to create missing TempVoice channels, or **Manual Setup** to configure them yourself.",
+                guild_id=ctx.guild.id,
+            ),
+            view=view,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
-        if ok:
-            await send_success(ctx, f"{e('dw_tempvoice_hub')} TempVoice Setup Complete", msg)
-        else:
-            await send_error(ctx, f"{e('dw_error')} TempVoice Setup Failed", msg)
+        view.message = sent
 
 
 @dataclass(slots=True)

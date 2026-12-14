@@ -27,6 +27,7 @@ from utils.embeds import (
 from utils.emojis import (
     e,
     get_synced_emoji_objects,
+    has_synced_application_emojis,
     partial_emoji,
     register_emoji_sync_hook,
 )
@@ -273,7 +274,7 @@ async def _build_tempvoice_legend_image(bot: DhwaniBot) -> io.BytesIO:
         return io.BytesIO(_LEGEND_IMAGE_CACHE)
 
     emoji_objs = get_synced_emoji_objects()
-    if not emoji_objs:
+    if not emoji_objs and not has_synced_application_emojis():
         try:
             fetched = await bot.fetch_application_emojis()
             emoji_objs = {em.name: em for em in fetched if em.name.startswith("dw_tempvoice_")}
@@ -394,15 +395,41 @@ async def post_or_refresh_interface_panel(
     return sent
 
 
+async def post_interface_in_voice_channel(
+    bot: DhwaniBot,
+    guild: discord.Guild,
+    vc: discord.VoiceChannel,
+    *,
+    owner_name: str,
+) -> discord.Message | None:
+    """Post the TempVoice Interface panel + tempvoice_ui.png directly inside *vc*'s chat."""
+    embed = info_embed(
+        "TempVoice Interface",
+        _build_interface_description(),
+        footer=f"Owner: {owner_name}",
+        guild_id=guild.id,
+    )
+    embed.set_image(url="attachment://tempvoice_ui.png")
+    buf = await _build_tempvoice_legend_image(bot)
+    try:
+        sent = await vc.send(
+            embed=embed,
+            file=discord.File(buf, filename="tempvoice_ui.png"),
+            view=TempVoiceView(bot),
+            allowed_mentions=_no_mentions(),
+        )
+        return sent
+    except discord.HTTPException:
+        logger.debug("Could not post TempVoice interface in VC %s (guild %s).", vc.id, guild.id, exc_info=True)
+        return None
+
+
 async def log_tempvc_event(
     bot: DhwaniBot,
     guild: discord.Guild,
-    *,
-    title: str,
-    description: str,
-    kind: Literal["info", "success", "neutral", "error"] = "neutral",
+    line: str,
 ) -> None:
-    """Send a concise timestamped audit card to the hidden #tempvc-logs channel if configured."""
+    """Send a single-line dark audit log embed to the hidden #tempvc-logs channel."""
     cfg = await bot.db.get_tempvc_config(guild.id)
     if cfg is None or cfg.log_channel_id is None:
         return
@@ -410,16 +437,7 @@ async def log_tempvc_event(
     if not isinstance(log_ch, discord.TextChannel):
         return
 
-    body = f"{description}\n<t:{int(time.time())}:T>"
-    if kind == "success":
-        embed = success_embed(title, body, guild_id=guild.id)
-    elif kind == "error":
-        embed = error_embed(title, body, guild_id=guild.id)
-    elif kind == "info":
-        embed = info_embed(title, body, guild_id=guild.id)
-    else:
-        embed = neutral_embed(title, body, guild_id=guild.id)
-
+    embed = discord.Embed(description=line, color=0x2B2D31)
     try:
         await log_ch.send(embed=embed, allowed_mentions=_no_mentions())
     except discord.HTTPException:
@@ -432,7 +450,7 @@ async def run_idempotent_tempvc_setup(
     *,
     actor: discord.abc.User,
 ) -> tuple[bool, str]:
-    """Idempotently configure TempVoice category, #interface, hub, and #tempvc-logs."""
+    """Idempotently configure TempVoice category, #interface, hub, and uncategorized #tempvc-logs."""
     perms = guild.me.guild_permissions
     if not perms.manage_channels or not perms.move_members:
         return False, "Dhwani needs **Manage Channels** and **Move Members** permissions."
@@ -449,16 +467,14 @@ async def run_idempotent_tempvc_setup(
             lambda c: c.name.strip().lower() in {"tempvoice", "temp voice"},
             guild.categories,
         )
-    created_items: list[str] = []
     try:
         if category is None:
             category = await guild.create_category(
                 name="TempVoice",
                 reason=f"TempVoice setup by {actor} ({actor.id})",
             )
-            created_items.append(f"**{category.name}**")
 
-        # 2. Interface channel (#interface)
+        # 2. Interface channel (#interface inside TempVoice)
         raw_iface = (
             guild.get_channel(cfg.interface_channel_id)
             if cfg and cfg.interface_channel_id
@@ -476,16 +492,15 @@ async def run_idempotent_tempvc_setup(
                 category=category,
                 reason=f"TempVoice interface channel by {actor} ({actor.id})",
             )
-            created_items.append(interface_ch.mention)
         await apply_interface_channel_permissions(interface_ch, guild)
 
-        # 3. Default Creator channel (only if 0 creator hubs exist)
-        live_creators = [
-            c
+        # 3. Default Creator channel inside TempVoice (only if 0 creator hubs exist)
+        live_hubs = [
+            ch
             for c in creators
-            if isinstance(guild.get_channel(c.channel_id), discord.VoiceChannel)
+            if isinstance((ch := guild.get_channel(c.channel_id)), discord.VoiceChannel)
         ]
-        if not live_creators:
+        if not live_hubs:
             hub = discord.utils.find(
                 lambda c: isinstance(c, discord.VoiceChannel)
                 and "join to create" in c.name.lower(),
@@ -497,7 +512,6 @@ async def run_idempotent_tempvc_setup(
                     category=category,
                     reason=f"TempVoice default creator hub by {actor} ({actor.id})",
                 )
-                created_items.append(hub.mention)
             max_kbps = max(8, int(guild.bitrate_limit // 1000))
             await bot.db.upsert_tempvc_creator(
                 channel_id=hub.id,
@@ -508,8 +522,11 @@ async def run_idempotent_tempvc_setup(
                 default_name="{user}'s VC",
                 bitrate_kbps=min(64, max_kbps),
             )
+            primary_hub = hub
+        else:
+            primary_hub = live_hubs[0]
 
-        # 4. Hidden log channel (#tempvc-logs)
+        # 4. Hidden uncategorized log channel (#tempvc-logs, category=None)
         raw_log = (
             guild.get_channel(cfg.log_channel_id)
             if cfg and cfg.log_channel_id
@@ -518,16 +535,17 @@ async def run_idempotent_tempvc_setup(
         log_ch = raw_log if isinstance(raw_log, discord.TextChannel) else None
         if log_ch is None:
             log_ch = discord.utils.find(
-                lambda c: isinstance(c, discord.TextChannel) and c.name == "tempvc-logs",
-                category.text_channels,
+                lambda c: isinstance(c, discord.TextChannel)
+                and c.name == "tempvc-logs"
+                and c.category is None,
+                guild.text_channels,
             )
         if log_ch is None:
             log_ch = await guild.create_text_channel(
                 name="tempvc-logs",
-                category=category,
+                category=None,
                 reason=f"TempVoice audit logs by {actor} ({actor.id})",
             )
-            created_items.append(log_ch.mention)
         await apply_log_channel_permissions(log_ch, guild)
 
         await bot.db.set_tempvc_config(
@@ -540,9 +558,104 @@ async def run_idempotent_tempvc_setup(
     except discord.HTTPException as exc:
         return False, f"TempVoice setup failed: {exc}"
 
-    if created_items:
-        return True, f"TempVoice ready ({', '.join(created_items)} created; {interface_ch.mention} refreshed)."
-    return True, f"Reused existing TempVoice setup and refreshed {interface_ch.mention}."
+    return (
+        True,
+        f"**Category:** `{category.name}` • **Interface:** {interface_ch.mention}\n"
+        f"**Creator Hub:** {primary_hub.mention} • **Logs:** {log_ch.mention}",
+    )
+
+
+class TempVoiceSetupView(discord.ui.View):
+    """Owner-locked Auto Setup vs. Manual Setup prompt for ?setup tempvc (60s)."""
+
+    def __init__(self, bot: DhwaniBot, *, owner_id: int) -> None:
+        super().__init__(timeout=60)
+        self.bot = bot
+        self.owner_id = owner_id
+        self.message: discord.Message | None = None
+        self.auto_setup_btn.emoji = partial_emoji("dw_success")
+        self.manual_setup_btn.emoji = partial_emoji("dw_module_setup")
+
+    def _disable_all(self) -> None:
+        for child in self.children:
+            if isinstance(child, discord.ui.Button):
+                child.disabled = True
+
+    async def on_timeout(self) -> None:
+        self._disable_all()
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
+
+    async def _check_owner(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                embed=error_embed(
+                    f"{e('dw_error')} Permission Denied",
+                    "You are not allowed to use this command.",
+                ),
+                ephemeral=True,
+                allowed_mentions=_no_mentions(),
+            )
+            return False
+        return True
+
+    @discord.ui.button(
+        label="Auto Setup",
+        style=discord.ButtonStyle.success,
+        emoji=partial_emoji("dw_success"),
+    )
+    async def auto_setup_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self._check_owner(interaction):
+            return
+        guild = interaction.guild
+        if guild is None:
+            return
+        await interaction.response.defer()
+        ok, msg = await run_idempotent_tempvc_setup(
+            self.bot, guild, actor=interaction.user
+        )
+        self._disable_all()
+        self.stop()
+        embed = (
+            success_embed(f"{e('dw_success')} TempVoice Auto Setup Complete", msg, guild_id=guild.id)
+            if ok
+            else error_embed(f"{e('dw_error')} TempVoice Setup Failed", msg, guild_id=guild.id)
+        )
+        await interaction.edit_original_response(embed=embed, view=self)
+
+    @discord.ui.button(
+        label="Manual Setup",
+        style=discord.ButtonStyle.secondary,
+        emoji=partial_emoji("dw_module_setup"),
+    )
+    async def manual_setup_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await self._check_owner(interaction):
+            return
+        guild = interaction.guild
+        if guild is None:
+            return
+        self._disable_all()
+        self.stop()
+        guide = (
+            "`/config tempvc creator` *(required)* — Register a Join-to-Create VC\n"
+            "`/config tempvc logs` *(optional)* — Set a hidden audit log channel\n"
+            "`/config tempvc interface` *(optional)* — Shared panel (every VC gets its own)"
+        )
+        await interaction.response.edit_message(
+            embed=info_embed(
+                f"{e('dw_module_setup')} TempVoice Manual Setup",
+                guide,
+                guild_id=guild.id,
+            ),
+            view=self,
+        )
 
 
 async def _send_followup(
@@ -578,13 +691,69 @@ async def _send_feature_disabled(
     )
 
 
+async def _lookup_active_vc_dual(
+    bot: DhwaniBot,
+    guild: discord.Guild,
+    member: discord.Member,
+    interaction_channel_id: int | None,
+    *,
+    allow_non_owner_claim: bool = False,
+) -> tuple[discord.VoiceChannel | None, ActiveTempVc | None, tuple[str, str] | None]:
+    """Dual-context resolver: channel chat first, then member's connected voice channel."""
+    vc: discord.VoiceChannel | None = None
+    record: ActiveTempVc | None = None
+
+    if interaction_channel_id is not None:
+        direct_rec = await bot.db.get_active_tempvc(interaction_channel_id)
+        if direct_rec is not None and direct_rec.guild_id == guild.id:
+            ch = guild.get_channel(direct_rec.channel_id)
+            if isinstance(ch, discord.VoiceChannel):
+                vc = ch
+                record = direct_rec
+
+    if record is None or vc is None:
+        voice_chan = member.voice.channel if member.voice else None
+        if not isinstance(voice_chan, discord.VoiceChannel):
+            return None, None, (
+                f"{e('dw_error')} Join a TempVoice First",
+                "Connect to your active Temporary Voice Channel first.",
+            )
+        voice_rec = await bot.db.get_active_tempvc(voice_chan.id)
+        if voice_rec is None or voice_rec.guild_id != guild.id:
+            return None, None, (
+                f"{e('dw_error')} Not a TempVoice Channel",
+                "You must be inside an active Temporary Voice Channel.",
+            )
+        vc = voice_chan
+        record = voice_rec
+
+    if allow_non_owner_claim:
+        in_this_vc = (
+            member.voice is not None
+            and member.voice.channel is not None
+            and member.voice.channel.id == vc.id
+        )
+        if not in_this_vc:
+            return None, None, (
+                f"{e('dw_error')} Join This VC First",
+                f"Connect to {vc.mention} to claim ownership.",
+            )
+    elif member.id != record.owner_id:
+        return None, None, (
+            f"{e('dw_error')} Owner Only",
+            f"Only <@{record.owner_id}> can control {vc.mention}.",
+        )
+
+    return vc, record, None
+
+
 async def _resolve_active_for_interaction(
     bot: DhwaniBot,
     interaction: discord.Interaction,
     *,
     allow_non_owner_claim: bool = False,
 ) -> tuple[discord.VoiceChannel, ActiveTempVc, discord.Member] | None:
-    """Resolve the active TempVoice channel the invoker is currently connected to."""
+    """Resolve the active TempVoice via VC text chat first, falling back to user's VC."""
     guild = interaction.guild
     if guild is None or not isinstance(interaction.user, discord.Member):
         await _send_followup(
@@ -596,43 +765,19 @@ async def _resolve_active_for_interaction(
         )
         return None
 
-    member = interaction.user
-    voice_chan = member.voice.channel if member.voice else None
-    if not isinstance(voice_chan, discord.VoiceChannel):
-        await _send_followup(
-            interaction,
-            embed=error_embed(
-                f"{e('dw_error')} Join a TempVoice First",
-                "Connect to your active Temporary Voice Channel first.",
-                guild_id=guild.id,
-            ),
-        )
+    vc, record, err_pair = await _lookup_active_vc_dual(
+        bot,
+        guild,
+        interaction.user,
+        interaction.channel_id,
+        allow_non_owner_claim=allow_non_owner_claim,
+    )
+    if err_pair is not None or vc is None or record is None:
+        title, desc = err_pair or (f"{e('dw_error')} Unavailable", "Could not resolve TempVoice.")
+        await _send_followup(interaction, embed=error_embed(title, desc, guild_id=guild.id))
         return None
 
-    record = await bot.db.get_active_tempvc(voice_chan.id)
-    if record is None or record.guild_id != guild.id:
-        await _send_followup(
-            interaction,
-            embed=error_embed(
-                f"{e('dw_error')} Not a TempVoice Channel",
-                "You must be inside an active Temporary Voice Channel.",
-                guild_id=guild.id,
-            ),
-        )
-        return None
-
-    if not allow_non_owner_claim and member.id != record.owner_id:
-        await _send_followup(
-            interaction,
-            embed=error_embed(
-                f"{e('dw_error')} Owner Only",
-                f"Only <@{record.owner_id}> can control {voice_chan.mention}.",
-                guild_id=guild.id,
-            ),
-        )
-        return None
-
-    return voice_chan, record, member
+    return vc, record, interaction.user
 
 
 # ----------------------------------------------------------------------
@@ -680,7 +825,7 @@ async def _sync_privacy_overwrites(
             reason=reason,
         )
 
-    # Keep guild.me able to manage/delete while honoring connect block if blocked.
+    # Keep guild.me able to post interface / manage / delete while honoring connect block if blocked.
     await vc.set_permissions(
         guild.me,
         view_channel=True,
@@ -690,6 +835,7 @@ async def _sync_privacy_overwrites(
         manage_channels=True,
         send_messages=True,
         embed_links=True,
+        attach_files=True,
         read_message_history=True,
         reason=reason,
     )
@@ -749,13 +895,6 @@ async def _action_rename(
             except discord.HTTPException:
                 pass
 
-    await log_tempvc_event(
-        bot,
-        guild,
-        title=f"{e('dw_tempvoice_name')} Channel Renamed",
-        description=f"{actor.mention} renamed {vc.mention} to **{clean}**.",
-        kind="info",
-    )
     return True, f"Renamed channel to **{clean}**."
 
 
@@ -776,13 +915,6 @@ async def _action_limit(
     except discord.HTTPException as exc:
         return False, f"Could not update user limit: {exc}"
     label = "Unlimited (`0`)" if limit == 0 else f"`{limit}`"
-    await log_tempvc_event(
-        bot,
-        vc.guild,
-        title=f"{e('dw_tempvoice_limit')} Limit Updated",
-        description=f"{actor.mention} set {vc.mention} limit to {label}.",
-        kind="info",
-    )
     return True, f"Set user limit of {vc.mention} to {label}."
 
 
@@ -831,12 +963,11 @@ async def _action_privacy(
         is_hidden=next_hidden,
     )
     action_word = {"lock": "Locked", "unlock": "Unlocked", "hide": "Hidden", "invisible": "Hidden", "show": "Shown", "visible": "Shown"}[normalized]
+    ts = int(time.time())
     await log_tempvc_event(
         bot,
         guild,
-        title=f"{e('dw_tempvoice_privacy')} Privacy Updated ({action_word})",
-        description=f"{actor.mention} set {vc.mention} to **{action_word}**.",
-        kind="info",
+        f"{e('dw_tempvoice_lock')} **{action_word}** {vc.mention} by {actor.mention} • <t:{ts}:t>",
     )
     return True, summary
 
@@ -859,13 +990,6 @@ async def _action_waiting_room(
             except discord.HTTPException as exc:
                 return False, f"Could not delete waiting room: {exc}"
         await bot.db.update_active_tempvc(vc.id, waiting_channel_id=None)
-        await log_tempvc_event(
-            bot,
-            guild,
-            title=f"{e('dw_tempvoice_waiting')} Waiting Room Disabled",
-            description=f"{actor.mention} disabled the waiting room for {vc.mention}.",
-            kind="neutral",
-        )
         return True, f"Disabled waiting room for {vc.mention}."
 
     overwrites: dict[discord.Role | discord.Member, discord.PermissionOverwrite] = {
@@ -893,13 +1017,6 @@ async def _action_waiting_room(
         return False, f"Could not create waiting room: {exc}"
 
     await bot.db.update_active_tempvc(vc.id, waiting_channel_id=waiting_vc.id)
-    await log_tempvc_event(
-        bot,
-        guild,
-        title=f"{e('dw_tempvoice_waiting')} Waiting Room Enabled",
-        description=f"{actor.mention} created waiting room {waiting_vc.mention} for {vc.mention}.",
-        kind="info",
-    )
     return True, f"Enabled waiting room {waiting_vc.mention}."
 
 
@@ -927,13 +1044,6 @@ async def _action_chat_toggle(
 
     await bot.db.update_active_tempvc(vc.id, chat_enabled=enable_next)
     state_label = "enabled" if enable_next else "disabled"
-    await log_tempvc_event(
-        bot,
-        guild,
-        title=f"{e('dw_tempvoice_chat')} VC Chat {state_label.title()}",
-        description=f"{actor.mention} {state_label} text chat in {vc.mention}.",
-        kind="info",
-    )
     return True, f"Text chat in {vc.mention} is now **{state_label}**."
 
 
@@ -952,13 +1062,6 @@ async def _action_region(
         )
     except discord.HTTPException as exc:
         return False, f"Could not update region to **{region_label}**: {exc}"
-    await log_tempvc_event(
-        bot,
-        vc.guild,
-        title=f"{e('dw_tempvoice_region')} Region Updated",
-        description=f"{actor.mention} set {vc.mention} region to **{region_label}**.",
-        kind="info",
-    )
     return True, f"Set voice region of {vc.mention} to **{region_label}**."
 
 
@@ -998,13 +1101,6 @@ async def _action_trust(
         trusted_users=tuple(trusted),
         blocked_users=tuple(blocked),
     )
-    await log_tempvc_event(
-        bot,
-        vc.guild,
-        title=f"{e('dw_tempvoice_trust')} User Trusted",
-        description=f"{actor.mention} trusted {', '.join(applied)} in {vc.mention}.",
-        kind="success",
-    )
     return True, f"Trusted {', '.join(applied)} in {vc.mention}."
 
 
@@ -1037,13 +1133,6 @@ async def _action_untrust(
         return False, "Could not untrust the selected member(s)."
 
     await bot.db.update_active_tempvc(vc.id, trusted_users=tuple(trusted))
-    await log_tempvc_event(
-        bot,
-        vc.guild,
-        title=f"{e('dw_tempvoice_untrust')} User Untrusted",
-        description=f"{actor.mention} untrusted {', '.join(applied)} in {vc.mention}.",
-        kind="neutral",
-    )
     return True, f"Untrusted {', '.join(applied)} in {vc.mention}."
 
 
@@ -1107,13 +1196,6 @@ async def _action_invite(
         trusted_users=tuple(trusted),
         blocked_users=tuple(blocked),
     )
-    await log_tempvc_event(
-        bot,
-        vc.guild,
-        title=f"{e('dw_tempvoice_invite')} User Invited",
-        description=f"{actor.mention} invited {', '.join(all_targets)} to {vc.mention}.",
-        kind="info",
-    )
     if dm_closed and not invited:
         return True, f"Granted access to {', '.join(dm_closed)} (DMs closed)."
     if dm_closed:
@@ -1140,12 +1222,11 @@ async def _action_kick(
     except discord.HTTPException as exc:
         return False, f"Could not kick {target.mention}: {exc}"
 
+    ts = int(time.time())
     await log_tempvc_event(
         bot,
         vc.guild,
-        title=f"{e('dw_tempvoice_kick')} User Kicked",
-        description=f"{actor.mention} kicked {target.mention} from {vc.mention}.",
-        kind="neutral",
+        f"{e('dw_tempvoice_block')} **Kicked** {target.mention} in {vc.mention} by {actor.mention} • <t:{ts}:t>",
     )
     return True, f"Kicked {target.mention} from {vc.mention}."
 
@@ -1160,7 +1241,7 @@ async def _action_block(
 ) -> tuple[bool, str]:
     blocked = set(record.blocked_users)
     trusted = set(record.trusted_users)
-    applied: list[str] = []
+    applied_members: list[discord.Member] = []
     errors: list[str] = []
     tracked_ids = {vc.id}
     if record.waiting_channel_id is not None:
@@ -1176,11 +1257,14 @@ async def _action_block(
             continue
         try:
             if is_dhwani:
-                # Keep view_channel + manage_channels so automatic deletion still works.
                 await vc.set_permissions(
                     target,
                     view_channel=True,
                     connect=False,
+                    send_messages=True,
+                    embed_links=True,
+                    attach_files=True,
+                    read_message_history=True,
                     manage_channels=True,
                     move_members=True,
                     reason=f"Dhwani blocked in TempVoice by {actor} ({actor.id})",
@@ -1215,11 +1299,11 @@ async def _action_block(
 
             blocked.add(target.id)
             trusted.discard(target.id)
-            applied.append(target.mention)
+            applied_members.append(target)
         except discord.HTTPException:
             errors.append(f"Could not block {target.mention}.")
 
-    if not applied:
+    if not applied_members:
         return False, errors[0] if errors else "No eligible targets could be blocked."
 
     await bot.db.update_active_tempvc(
@@ -1227,14 +1311,14 @@ async def _action_block(
         blocked_users=tuple(blocked),
         trusted_users=tuple(trusted),
     )
-    await log_tempvc_event(
-        bot,
-        vc.guild,
-        title=f"{e('dw_tempvoice_block')} User Blocked",
-        description=f"{actor.mention} blocked {', '.join(applied)} from {vc.mention}.",
-        kind="error",
-    )
-    return True, f"Blocked {', '.join(applied)} from {vc.mention}."
+    ts = int(time.time())
+    for t_member in applied_members:
+        await log_tempvc_event(
+            bot,
+            vc.guild,
+            f"{e('dw_tempvoice_block')} **Blocked** {t_member.mention} in {vc.mention} by {actor.mention} • <t:{ts}:t>",
+        )
+    return True, f"Blocked {', '.join(m.mention for m in applied_members)} from {vc.mention}."
 
 
 async def _action_unblock(
@@ -1246,7 +1330,7 @@ async def _action_unblock(
     actor: discord.Member,
 ) -> tuple[bool, str]:
     blocked = set(record.blocked_users)
-    applied: list[str] = []
+    applied_members: list[discord.Member] = []
     for target in members:
         if target.id == record.owner_id:
             continue
@@ -1262,6 +1346,7 @@ async def _action_unblock(
                     manage_channels=True,
                     send_messages=True,
                     embed_links=True,
+                    attach_files=True,
                     read_message_history=True,
                     reason=f"Dhwani unblocked in TempVoice by {actor} ({actor.id})",
                 )
@@ -1272,22 +1357,22 @@ async def _action_unblock(
                     reason=f"TempVoice unblocked by {actor} ({actor.id})",
                 )
             blocked.discard(target.id)
-            applied.append(target.mention)
+            applied_members.append(target)
         except discord.HTTPException:
             continue
 
-    if not applied:
+    if not applied_members:
         return False, "Could not unblock the selected target(s)."
 
     await bot.db.update_active_tempvc(vc.id, blocked_users=tuple(blocked))
-    await log_tempvc_event(
-        bot,
-        vc.guild,
-        title=f"{e('dw_tempvoice_unblock')} User Unblocked",
-        description=f"{actor.mention} unblocked {', '.join(applied)} in {vc.mention}.",
-        kind="success",
-    )
-    return True, f"Unblocked {', '.join(applied)} in {vc.mention}."
+    ts = int(time.time())
+    for t_member in applied_members:
+        await log_tempvc_event(
+            bot,
+            vc.guild,
+            f"{e('dw_tempvoice_block')} **Unblocked** {t_member.mention} in {vc.mention} by {actor.mention} • <t:{ts}:t>",
+        )
+    return True, f"Unblocked {', '.join(m.mention for m in applied_members)} in {vc.mention}."
 
 
 async def _action_claim(
@@ -1318,12 +1403,11 @@ async def _action_claim(
     except discord.HTTPException:
         pass
 
+    ts = int(time.time())
     await log_tempvc_event(
         bot,
         vc.guild,
-        title=f"{e('dw_tempvoice_claim')} Ownership Claimed",
-        description=f"<@{old_owner_id}> -> {claimer.mention} in {vc.mention}.",
-        kind="success",
+        f"{e('dw_tempvoice_transfer')} **Claimed** {vc.mention}: <@{old_owner_id}> → {claimer.mention} • <t:{ts}:t>",
     )
     return True, f"You are now the owner of {vc.mention}."
 
@@ -1360,12 +1444,11 @@ async def _action_transfer(
     except discord.HTTPException:
         pass
 
+    ts = int(time.time())
     await log_tempvc_event(
         bot,
         vc.guild,
-        title=f"{e('dw_tempvoice_transfer')} Ownership Transferred",
-        description=f"<@{old_owner_id}> -> {new_owner.mention} in {vc.mention}.",
-        kind="info",
+        f"{e('dw_tempvoice_transfer')} **Transferred** {vc.mention}: <@{old_owner_id}> → {new_owner.mention} • <t:{ts}:t>",
     )
     return True, f"Transferred {vc.mention} ownership to {new_owner.mention}."
 
@@ -1398,7 +1481,7 @@ async def _delete_tempvc_pair(
             except discord.HTTPException:
                 pass
 
-    ch_name = vc.name if vc is not None else f"`{record.channel_id}`"
+    ch_name = vc.name if vc is not None else str(record.channel_id)
     await bot.db.delete_active_tempvc(record.channel_id)
     if vc is not None:
         try:
@@ -1406,12 +1489,11 @@ async def _delete_tempvc_pair(
         except discord.HTTPException:
             pass
 
+    ts = int(time.time())
     await log_tempvc_event(
         bot,
         guild,
-        title=f"{e('dw_tempvoice_delete')} Channel Deleted",
-        description=f"Deleted **{ch_name}** (Owner: <@{record.owner_id}> • {log_reason}).",
-        kind="neutral",
+        f"{e('dw_tempvoice_delete')} **Deleted** `#{ch_name}` *({log_reason})* • <t:{ts}:t>",
     )
 
 
@@ -1922,47 +2004,46 @@ class TempVoiceView(discord.ui.View):
                 item.label = None
                 item.emoji = partial_emoji(_BUTTON_EMOJI_KEYS[item.custom_id])
 
+    async def _resolve_modal_vc(
+        self, interaction: discord.Interaction
+    ) -> discord.VoiceChannel | None:
+        guild = interaction.guild
+        if guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                embed=error_embed(f"{e('dw_error')} Server Only", "TempVoice controls only work inside a server."),
+                ephemeral=True,
+                allowed_mentions=_no_mentions(),
+            )
+            return None
+        vc, _rec, err_pair = await _lookup_active_vc_dual(
+            self.bot,
+            guild,
+            interaction.user,
+            interaction.channel_id,
+        )
+        if err_pair is not None or vc is None:
+            title, desc = err_pair or (f"{e('dw_error')} Unavailable", "Could not resolve TempVoice.")
+            await interaction.response.send_message(
+                embed=error_embed(title, desc, guild_id=guild.id),
+                ephemeral=True,
+                allowed_mentions=_no_mentions(),
+            )
+            return None
+        return vc
+
     # ---------------- Row 1 ----------------
 
     @discord.ui.button(label=None, emoji="✏️", style=discord.ButtonStyle.secondary, custom_id="tempvc:name", row=0)
     async def btn_name(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        member = interaction.user
-        vc = member.voice.channel if isinstance(member, discord.Member) and member.voice else None
-        if not isinstance(vc, discord.VoiceChannel):
-            await interaction.response.send_message(
-                embed=error_embed(f"{e('dw_error')} Join a TempVoice First", "Connect to your Temporary Voice Channel first."),
-                ephemeral=True,
-                allowed_mentions=_no_mentions(),
-            )
-            return
-        record = await self.bot.db.get_active_tempvc(vc.id)
-        if record is None or record.owner_id != member.id:
-            await interaction.response.send_message(
-                embed=error_embed(f"{e('dw_error')} Owner Only", "You must own your active Temporary Voice Channel."),
-                ephemeral=True,
-                allowed_mentions=_no_mentions(),
-            )
+        vc = await self._resolve_modal_vc(interaction)
+        if vc is None:
             return
         await interaction.response.send_modal(TempVoiceNameModal(self.bot, vc.name))
 
     @discord.ui.button(label=None, emoji="👥", style=discord.ButtonStyle.secondary, custom_id="tempvc:limit", row=0)
     async def btn_limit(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        member = interaction.user
-        vc = member.voice.channel if isinstance(member, discord.Member) and member.voice else None
-        if not isinstance(vc, discord.VoiceChannel):
-            await interaction.response.send_message(
-                embed=error_embed(f"{e('dw_error')} Join a TempVoice First", "Connect to your Temporary Voice Channel first."),
-                ephemeral=True,
-                allowed_mentions=_no_mentions(),
-            )
-            return
-        record = await self.bot.db.get_active_tempvc(vc.id)
-        if record is None or record.owner_id != member.id:
-            await interaction.response.send_message(
-                embed=error_embed(f"{e('dw_error')} Owner Only", "You must own your active Temporary Voice Channel."),
-                ephemeral=True,
-                allowed_mentions=_no_mentions(),
-            )
+        vc = await self._resolve_modal_vc(interaction)
+        if vc is None:
             return
         await interaction.response.send_modal(TempVoiceLimitModal(self.bot, vc.user_limit))
 
@@ -2638,6 +2719,7 @@ class TempVoiceCog(commands.Cog, name="TempVoice"):
             manage_channels=True,
             send_messages=True,
             embed_links=True,
+            attach_files=True,
             read_message_history=True,
         )
         overwrites[member] = discord.PermissionOverwrite(
@@ -2699,16 +2781,22 @@ class TempVoiceCog(commands.Cog, name="TempVoice"):
                 pass
             return
 
-        cat_note = f"{chosen_category.name}{' (fallback)' if used_fallback else ''}" if chosen_category else "None"
+        sent_iface = await post_interface_in_voice_channel(
+            self.bot,
+            guild,
+            temp_vc,
+            owner_name=member.display_name,
+        )
+        if sent_iface is not None:
+            await self.bot.db.update_active_tempvc(
+                temp_vc.id, interface_msg_id=sent_iface.id
+            )
+
+        ts = int(time.time())
         await log_tempvc_event(
             self.bot,
             guild,
-            title=f"{e('dw_tempvoice_hub')} Channel Created",
-            description=(
-                f"{member.mention} created {temp_vc.mention} via {creator_vc.mention}.\n"
-                f"Category: **{cat_note}** • Bitrate: `{bitrate_bps // 1000}kbps` • Limit: `{user_limit or '∞'}`"
-            ),
-            kind="success",
+            f"{e('dw_tempvoice_claim')} **Created** {temp_vc.mention} by {member.mention} *(via {creator_vc.mention})* • <t:{ts}:t>",
         )
 
     async def _enforce_tempvc_join(
@@ -2718,13 +2806,6 @@ class TempVoiceCog(commands.Cog, name="TempVoice"):
         guild = member.guild
         # Always allow server administrators.
         if not member.bot and member.guild_permissions.administrator:
-            await log_tempvc_event(
-                self.bot,
-                guild,
-                title=f"{e('dw_tempvoice_join')} Member Joined",
-                description=f"{member.mention} joined {joined_vc.mention} ({sum(1 for m in joined_vc.members if not m.bot)} in VC).",
-                kind="info",
-            )
             return
 
         # Dhwani check: allow unless guild.me.id is explicitly blocked.
@@ -2740,12 +2821,11 @@ class TempVoiceCog(commands.Cog, name="TempVoice"):
                     await member.move_to(None, reason="Dhwani is blocked from this TempVoice")
                 except discord.HTTPException:
                     pass
+                ts = int(time.time())
                 await log_tempvc_event(
                     self.bot,
                     guild,
-                    title=f"{e('dw_shield')} Access Blocked",
-                    description=f"Disconnected **Dhwani** from {joined_vc.mention} (bot blocked by owner).",
-                    kind="error",
+                    f"{e('dw_tempvoice_block')} **Denied Entry** {guild.me.mention} in {joined_vc.mention} by {guild.me.mention} • <t:{ts}:t>",
                 )
             return
 
@@ -2758,12 +2838,11 @@ class TempVoiceCog(commands.Cog, name="TempVoice"):
                     await member.move_to(None, reason="Unauthorized TempVoice join blocked")
                 except discord.HTTPException:
                     pass
+                ts = int(time.time())
                 await log_tempvc_event(
                     self.bot,
                     guild,
-                    title=f"{e('dw_shield')} Unauthorized Join Blocked",
-                    description=f"Disconnected {member.mention} from locked/hidden/blocked {joined_vc.mention}.",
-                    kind="error",
+                    f"{e('dw_tempvoice_block')} **Denied Entry** {member.mention} in {joined_vc.mention} by {guild.me.mention} • <t:{ts}:t>",
                 )
                 return
 
@@ -2775,23 +2854,13 @@ class TempVoiceCog(commands.Cog, name="TempVoice"):
                     await member.move_to(None, reason="TempVoice full VC overflow blocked")
                 except discord.HTTPException:
                     pass
+                ts = int(time.time())
                 await log_tempvc_event(
                     self.bot,
                     guild,
-                    title=f"{e('dw_shield')} Full VC Overflow Blocked",
-                    description=f"Disconnected {member.mention} from full {joined_vc.mention} (`{joined_vc.user_limit}` cap).",
-                    kind="error",
+                    f"{e('dw_tempvoice_block')} **Denied Entry** {member.mention} in {joined_vc.mention} by {guild.me.mention} • <t:{ts}:t>",
                 )
                 return
-
-        if not member.bot:
-            await log_tempvc_event(
-                self.bot,
-                guild,
-                title=f"{e('dw_tempvoice_join')} Member Joined",
-                description=f"{member.mention} joined {joined_vc.mention} ({sum(1 for m in joined_vc.members if not m.bot)} in VC).",
-                kind="info",
-            )
 
     async def _handle_waiting_room_join(
         self, member: discord.Member, waiting_vc: discord.VoiceChannel, record: ActiveTempVc
@@ -2895,18 +2964,8 @@ class TempVoiceCog(commands.Cog, name="TempVoice"):
 
         guild = member.guild
 
-        # Handle leaves first (log non-bot leave + automatic empty cleanup).
+        # Handle leaves first (automatic empty cleanup — do not spam member leave logs).
         if isinstance(left_vc, discord.VoiceChannel):
-            left_rec = await self.bot.db.get_active_tempvc(left_vc.id)
-            if left_rec is not None and not member.bot:
-                remaining_humans = sum(1 for m in left_vc.members if not m.bot)
-                await log_tempvc_event(
-                    self.bot,
-                    guild,
-                    title=f"{e('dw_tempvoice_leave')} Member Left",
-                    description=f"{member.mention} left {left_vc.mention} ({remaining_humans} remaining).",
-                    kind="neutral",
-                )
             await self._maybe_cleanup_empty(guild, left_vc)
 
         # Handle joins (creator hubs, active TempVoice gatekeeper, waiting rooms).
@@ -2945,12 +3004,11 @@ class TempVoiceCog(commands.Cog, name="TempVoice"):
                         pass
             await self.bot.db.delete_active_tempvc(rec.channel_id)
             self._channel_locks.pop(rec.channel_id, None)
+            ts = int(time.time())
             await log_tempvc_event(
                 self.bot,
                 guild,
-                title=f"{e('dw_tempvoice_delete')} Channel Deleted",
-                description=f"**{channel.name}** was deleted manually (Owner: <@{rec.owner_id}>).",
-                kind="neutral",
+                f"{e('dw_tempvoice_delete')} **Deleted** `#{channel.name}` *(Manual)* • <t:{ts}:t>",
             )
             return
 
