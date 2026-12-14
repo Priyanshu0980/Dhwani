@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import discord
@@ -50,6 +51,10 @@ EMOJI_FALLBACKS: dict[str, str] = {
     "dw_tempvoice_name": "✏️",
     "dw_tempvoice_limit": "👥",
     "dw_tempvoice_privacy": "🔒",
+    "dw_tempvoice_lock": "🔒",
+    "dw_tempvoice_unlock": "🔓",
+    "dw_tempvoice_visible": "👁️",
+    "dw_tempvoice_invisible": "👻",
     "dw_tempvoice_waiting": "⏳",
     "dw_tempvoice_chat": "💬",
     "dw_tempvoice_trust": "✅",
@@ -126,6 +131,19 @@ _KEY_ALIASES: dict[str, str] = {
 
 # Live cache of Application Emojis starting with "dw_" (name -> "<:name:id>" / "<a:name:id>").
 APP_EMOJIS: dict[str, str] = {}
+APP_EMOJI_OBJECTS: dict[str, discord.Emoji] = {}
+_SYNC_HOOKS: list[Callable[[], None]] = []
+
+
+def register_emoji_sync_hook(callback: Callable[[], None]) -> None:
+    """Register a callback invoked whenever application emojis are re-synced."""
+    if callback not in _SYNC_HOOKS:
+        _SYNC_HOOKS.append(callback)
+
+
+def get_synced_emoji_objects() -> dict[str, discord.Emoji]:
+    """Return a shallow snapshot of synced ``dw_*`` Emoji objects."""
+    return dict(APP_EMOJI_OBJECTS)
 
 
 def _canonical_key(key: str) -> str:
@@ -137,12 +155,21 @@ async def sync_application_emojis(bot: commands.Bot) -> int:
     """Fetch Discord Application Emojis and cache every ``dw_*`` entry cleanly."""
     fetched = await bot.fetch_application_emojis()
     synced: dict[str, str] = {}
+    synced_objects: dict[str, discord.Emoji] = {}
     for emoji in fetched:
         if emoji.name.startswith("dw_"):
             synced[emoji.name] = str(emoji)
+            synced_objects[emoji.name] = emoji
 
     APP_EMOJIS.clear()
     APP_EMOJIS.update(synced)
+    APP_EMOJI_OBJECTS.clear()
+    APP_EMOJI_OBJECTS.update(synced_objects)
+    for hook in _SYNC_HOOKS:
+        try:
+            hook()
+        except Exception:
+            logger.debug("Emoji sync hook failed.", exc_info=True)
     logger.info("Synced %d dw_* application emoji(s).", len(APP_EMOJIS))
     return len(APP_EMOJIS)
 
