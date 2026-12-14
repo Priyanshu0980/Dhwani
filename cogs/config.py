@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
+from cogs.tempvoice import (
+    MAX_CREATORS_PER_GUILD,
+    apply_interface_channel_permissions,
+    apply_log_channel_permissions,
+    post_or_refresh_interface_panel,
+    run_idempotent_tempvc_setup,
+)
 from utils.embeds import (
     error_embed,
     info_embed,
@@ -20,6 +27,7 @@ from utils.embeds import (
     send_success,
     success_embed,
 )
+from utils.emojis import e
 from utils.permissions import (
     check_perk_role_safety,
     is_bot_admin,
@@ -133,6 +141,7 @@ class ConfigCog(commands.Cog, name="Config"):
         description="View or manage server role configuration.",
         fallback="overview",
     )
+    @app_commands.default_permissions(administrator=True)
     @commands.guild_only()
     async def config_group(self, ctx: commands.Context[DhwaniBot]) -> None:
         """Display the server configuration overview card."""
@@ -990,80 +999,227 @@ class ConfigCog(commands.Cog, name="Config"):
             set_fn=self.bot.db.set_mod_log_channel_id,
         )
 
-    @config_group.command(
-        name="tempvc",
-        description="Set an existing voice channel as the Join-to-Create TempVoice hub.",
-    )
-    @app_commands.describe(channel="Voice channel to use as the Join-to-Create hub.")
-    async def config_tempvc_channel(
-        self,
-        ctx: commands.Context[DhwaniBot],
-        channel: discord.VoiceChannel | None = None,
-    ) -> None:
-        if ctx.guild is None or not isinstance(ctx.author, discord.Member):
-            await send_error(
-                ctx, "Server Only", "This command can only be used inside a server."
-            )
-            return
-        if not (
-            await is_management_member(self.bot, ctx.guild, ctx.author)
-            or await self.bot.db.is_bot_admin(ctx.guild.id, ctx.author.id)
-        ):
+    async def _require_slash_admin(
+        self, ctx: commands.Context[DhwaniBot]
+    ) -> discord.Interaction | None:
+        """Enforce slash-only execution and runtime Administrator permission."""
+        if ctx.interaction is None:
             await send_error(
                 ctx,
-                "Permission Denied",
-                "You are not allowed to use this command.",
+                f"{e('dw_error')} Slash Command Required",
+                "Use `/config tempvc` slash commands.",
+            )
+            return None
+        interaction = ctx.interaction
+        if ctx.guild is None or not isinstance(ctx.author, discord.Member):
+            await interaction.response.send_message(
+                embed=error_embed(f"{e('dw_error')} Server Only", "Use this command inside a server."),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return None
+        if not (ctx.author.guild_permissions.administrator or ctx.author.id == ctx.guild.owner_id):
+            await interaction.response.send_message(
+                embed=error_embed(f"{e('dw_error')} Permission Denied", "You are not allowed to use this command."),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return None
+        return interaction
+
+    @config_group.group(
+        name="tempvc",
+        description="Configure TempVoice channels and creator hubs (Admin only).",
+        invoke_without_command=True,
+    )
+    async def config_tempvc_group(self, ctx: commands.Context[DhwaniBot]) -> None:
+        await send_info(
+            ctx,
+            f"{e('dw_tempvoice_hub')} TempVoice Config",
+            "Use `/config tempvc interface`, `/config tempvc logs`, `/config tempvc creator`, or `/config tempvc remove`.",
+        )
+
+    @config_tempvc_group.command(
+        name="interface",
+        description="Bind and lock the TempVoice interface channel and post the control panel.",
+    )
+    @app_commands.describe(channel="Text channel to host the TempVoice control panel.")
+    async def config_tempvc_interface(
+        self, ctx: commands.Context[DhwaniBot], channel: discord.TextChannel
+    ) -> None:
+        interaction = await self._require_slash_admin(ctx)
+        if interaction is None or ctx.guild is None:
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await apply_interface_channel_permissions(channel, ctx.guild)
+            await post_or_refresh_interface_panel(self.bot, ctx.guild, channel)
+        except discord.HTTPException as exc:
+            await interaction.followup.send(
+                embed=error_embed(f"{e('dw_error')} Interface Failed", f"Could not configure {channel.mention}: {exc}", guild_id=ctx.guild.id),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        await interaction.followup.send(
+            embed=success_embed(f"{e('dw_success')} Interface Configured", f"Locked {channel.mention} and posted the TempVoice interface.", guild_id=ctx.guild.id),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @config_tempvc_group.command(
+        name="logs",
+        description="Bind a hidden text channel for TempVoice audit logs.",
+    )
+    @app_commands.describe(channel="Hidden text channel for TempVoice logs.")
+    async def config_tempvc_logs(
+        self, ctx: commands.Context[DhwaniBot], channel: discord.TextChannel
+    ) -> None:
+        interaction = await self._require_slash_admin(ctx)
+        if interaction is None or ctx.guild is None:
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await apply_log_channel_permissions(channel, ctx.guild)
+            await self.bot.db.set_tempvc_config(ctx.guild.id, log_channel_id=channel.id)
+        except discord.HTTPException as exc:
+            await interaction.followup.send(
+                embed=error_embed(f"{e('dw_error')} Log Config Failed", f"Could not update {channel.mention}: {exc}", guild_id=ctx.guild.id),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        await interaction.followup.send(
+            embed=success_embed(f"{e('dw_success')} TempVoice Logs Set", f"Bound hidden TempVoice logs to {channel.mention}.", guild_id=ctx.guild.id),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @config_tempvc_group.command(
+        name="creator",
+        description="Register or update a Join-to-Create hub (max 3 per server).",
+    )
+    @app_commands.describe(
+        channel="Permanent voice channel to act as a Join-to-Create hub.",
+        category="Category for spawned channels (defaults to hub's category).",
+        limit="Default user limit (0 = unlimited, max 99).",
+        name="Name template supporting {user}, {display_name}, {username}, {index}, {limit}.",
+        bitrate="Bitrate in kbps (auto-clamped to server limit).",
+        fallback_category="Overflow category if primary hits Discord's 50-channel cap.",
+    )
+    async def config_tempvc_creator(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        channel: discord.VoiceChannel,
+        category: discord.CategoryChannel | None = None,
+        limit: app_commands.Range[int, 0, 99] = 0,
+        name: str = "{user}'s VC",
+        bitrate: Literal[64, 96, 128, 256, 384] = 64,
+        fallback_category: discord.CategoryChannel | None = None,
+    ) -> None:
+        interaction = await self._require_slash_admin(ctx)
+        if interaction is None or ctx.guild is None:
+            return
+        await interaction.response.defer(ephemeral=True)
+
+        if await self.bot.db.is_tempvc_channel(channel.id):
+            await interaction.followup.send(
+                embed=error_embed(f"{e('dw_error')} Invalid Channel", "Cannot select an active temporary VC as a creator hub.", guild_id=ctx.guild.id),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
             )
             return
 
-        if channel is None:
-            cfg = await self.bot.db.get_tempvc_config(ctx.guild.id)
-            if cfg is None or cfg.creator_channel_id is None:
-                desc = (
-                    "TempVoice is not configured yet.\n"
-                    "Use `?config tempvc #voice-channel` or `?tempvc setup`."
-                )
-            else:
-                hub = ctx.guild.get_channel(cfg.creator_channel_id)
-                desc = (
-                    f"Current Join-to-Create hub: {hub.mention}"
-                    if hub
-                    else f"Configured Join-to-Create hub (`Deleted {cfg.creator_channel_id}`) no longer exists. Set a new one with `?config tempvc #voice-channel`."
-                )
-            await send_info(ctx, f"TempVoice Hub — {ctx.guild.name}", desc)
+        live_ids = {c.id for c in ctx.guild.channels}
+        await self.bot.db.prune_deleted_tempvc_creators(ctx.guild.id, live_ids)
+        creators = await self.bot.db.get_tempvc_creators(ctx.guild.id)
+        existing_ids = {c.channel_id for c in creators}
+        if channel.id not in existing_ids and len(creators) >= MAX_CREATORS_PER_GUILD:
+            await interaction.followup.send(
+                embed=error_embed(
+                    f"{e('dw_error')} Creator Limit Reached",
+                    f"Maximum of **{MAX_CREATORS_PER_GUILD}** creator hubs reached. Remove one with `/config tempvc remove`.",
+                    guild_id=ctx.guild.id,
+                ),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
             return
 
-        await self.bot.db.set_tempvc_config(
-            ctx.guild.id,
-            creator_channel_id=channel.id,
-            category_id=channel.category_id,
+        clean_name = name.strip()[:100] or "{user}'s VC"
+        target_cat = category or channel.category
+        max_kbps = max(8, int(ctx.guild.bitrate_limit // 1000))
+        actual_kbps = min(int(bitrate), max_kbps)
+        cap_note = f" (capped from `{bitrate}kbps`)" if actual_kbps < int(bitrate) else ""
+
+        await self.bot.db.upsert_tempvc_creator(
+            channel_id=channel.id,
+            guild_id=ctx.guild.id,
+            category_id=target_cat.id if target_cat else None,
+            fallback_category_id=fallback_category.id if fallback_category else None,
+            default_limit=int(limit),
+            default_name=clean_name,
+            bitrate_kbps=actual_kbps,
         )
-        cat_label = channel.category.name if channel.category else "No Category"
-        await send_success(
-            ctx,
-            "TempVoice Hub Set",
-            f"Set {channel.mention} as the server's **Join-to-Create** hub (Category: **{cat_label}**).",
+        await interaction.followup.send(
+            embed=success_embed(
+                f"{e('dw_tempvoice_hub')} Creator Hub Saved",
+                f"Configured {channel.mention} (`{actual_kbps}kbps`{cap_note}, limit `{limit or '∞'}`).",
+                guild_id=ctx.guild.id,
+            ),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @config_tempvc_group.command(
+        name="remove",
+        description="Unregister a Join-to-Create TempVoice creator hub.",
+    )
+    @app_commands.describe(channel="Creator voice channel to remove from TempVoice config.")
+    async def config_tempvc_remove(
+        self, ctx: commands.Context[DhwaniBot], channel: discord.VoiceChannel
+    ) -> None:
+        interaction = await self._require_slash_admin(ctx)
+        if interaction is None or ctx.guild is None:
+            return
+        await interaction.response.defer(ephemeral=True)
+        await self.bot.db.prune_deleted_tempvc_creators(
+            ctx.guild.id, {c.id for c in ctx.guild.channels}
+        )
+        removed = await self.bot.db.delete_tempvc_creator(channel.id)
+        if not removed:
+            await interaction.followup.send(
+                embed=error_embed(f"{e('dw_error')} Not Found", f"{channel.mention} is not a configured creator hub.", guild_id=ctx.guild.id),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        await interaction.followup.send(
+            embed=success_embed(f"{e('dw_success')} Creator Hub Removed", f"Removed {channel.mention} from TempVoice hubs.", guild_id=ctx.guild.id),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
 
     # ------------------------------------------------------------------
-    # Master ?setup Command (Server Owner & Server Admins Only)
+    # Owner-Only ?setup & ?setup tempvc Commands
     # ------------------------------------------------------------------
 
-    @commands.hybrid_command(
+    @commands.group(
         name="setup",
-        description="Inspect Dhwani setup status and auto-create missing roles/channels (Admin only).",
+        description="Inspect Dhwani setup or initialize TempVoice (Server Owner only).",
+        invoke_without_command=True,
     )
     @commands.guild_only()
     async def setup_command(self, ctx: commands.Context[DhwaniBot]) -> None:
         if ctx.guild is None:
             await send_error(
-                ctx, "Server Only", "This command can only be used inside a server."
+                ctx, f"{e('dw_error')} Server Only", "This command can only be used inside a server."
             )
             return
-        if not await is_owner_or_server_admin(self.bot, ctx.guild, ctx.author):
+        if ctx.author.id != ctx.guild.owner_id:
             await send_error(
                 ctx,
-                "Permission Denied",
+                f"{e('dw_error')} Permission Denied",
                 "You are not allowed to use this command.",
             )
             return
@@ -1076,6 +1232,32 @@ class ConfigCog(commands.Cog, name="Config"):
             allowed_mentions=discord.AllowedMentions.none(),
         )
         view.message = sent
+
+    @setup_command.command(
+        name="tempvc",
+        description="Idempotently initialize TempVoice category, #interface, hub, and #tempvc-logs (Server Owner only).",
+    )
+    async def setup_tempvc_cmd(self, ctx: commands.Context[DhwaniBot]) -> None:
+        if ctx.guild is None:
+            await send_error(
+                ctx, f"{e('dw_error')} Server Only", "This command can only be used inside a server."
+            )
+            return
+        if ctx.author.id != ctx.guild.owner_id:
+            await send_error(
+                ctx,
+                f"{e('dw_error')} Permission Denied",
+                "You are not allowed to use this command.",
+            )
+            return
+
+        ok, msg = await run_idempotent_tempvc_setup(
+            self.bot, ctx.guild, actor=ctx.author
+        )
+        if ok:
+            await send_success(ctx, f"{e('dw_tempvoice_hub')} TempVoice Setup Complete", msg)
+        else:
+            await send_error(ctx, f"{e('dw_error')} TempVoice Setup Failed", msg)
 
 
 @dataclass(slots=True)

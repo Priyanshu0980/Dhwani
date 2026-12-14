@@ -67,6 +67,8 @@ EMOJI_FALLBACKS: dict[str, str] = {
     "dw_tempvoice_claim": "👑",
     "dw_tempvoice_transfer": "🔁",
     "dw_tempvoice_delete": "🗑️",
+    "dw_tempvoice_join": "📥",
+    "dw_tempvoice_leave": "📤",
     # Help & module categories
     "dw_module_config": "⚙️",
     "dw_module_roles": "🎭",

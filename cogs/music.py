@@ -1396,6 +1396,14 @@ class MusicCog(commands.Cog, name="Music"):
                 return None
             return existing_vc
 
+        if await self.bot.db.is_bot_blocked_in_tempvc(target_channel.id, guild.me.id):
+            await send_error(
+                ctx,
+                f"{e('dw_error')} Blocked in TempVoice",
+                f"Dhwani is blocked from joining {target_channel.mention}.",
+            )
+            return None
+
         perms = target_channel.permissions_for(guild.me)
         if not perms.connect or not perms.speak:
             await send_error(

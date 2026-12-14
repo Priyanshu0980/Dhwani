@@ -98,7 +98,7 @@ class DhwaniBot(commands.Bot):
             if (cmd is not None and cmd.root_parent is not None)
             else (cmd.name if cmd is not None else "")
         )
-        if root in {"setup", "config", "ping", "help", "syncemojis"}:
+        if root in {"setup", "config", "ping", "help", "syncemojis", "botadmin"}:
             return True
         if await self.db.is_setup_complete(ctx.guild.id):
             return True
@@ -119,7 +119,7 @@ class DhwaniBot(commands.Bot):
             if root_parent is not None
             else (cmd.name if cmd is not None else "")
         )
-        if root in {"setup", "config", "ping", "help", "syncemojis"}:
+        if root in {"setup", "config", "ping", "help", "syncemojis", "botadmin"}:
             return True
         if await self.db.is_setup_complete(interaction.guild.id):
             return True

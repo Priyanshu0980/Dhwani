@@ -91,11 +91,10 @@ HELP_MODULES: tuple[HelpModule, ...] = (
         label="TempVoice",
         aliases=("tempvoice", "tempvc", "temp", "temp vc", "temp voice"),
         commands_template=(
-            "`{p}tempvc setup` — Auto-create **Temp Voice** category & Join-to-Create hub\n"
-            "`{p}tempvc channel #vc` (`{p}config tempvc #vc`) — Set Join-to-Create hub\n"
-            "`{p}tempvc name <template>` • `{p}tempvc disable`\n"
-            "`/voice name|limit|privacy|trust|untrust|invite`\n"
-            "`/voice kick|region|block|unblock|claim|transfer|delete`"
+            "`{p}setup tempvc` — Owner-only idempotent TempVoice setup\n"
+            "`/config tempvc <interface|logs|creator|remove>` — Admin config\n"
+            "`/tempvc <name|limit|privacy|claim|transfer|delete>` — Room controls\n"
+            "`/tempvc user <block|unblock|trust|untrust|invite|kick>` — Access controls"
         ),
     ),
     HelpModule(
