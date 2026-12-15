@@ -139,12 +139,12 @@ HELP_MODULES: tuple[HelpModule, ...] = (
         key="branding",
         emoji="🎨",
         label="Branding",
-        aliases=("brand", "branding"),
+        aliases=("branding", "brand"),
         commands_template=(
-            "`{p}brand` — View current per-server branding settings\n"
-            "`{p}brand avatar <url/attachment>` • `{p}brand banner <url/attachment>`\n"
-            "`{p}brand bio <text>` • `{p}brand color <hex>`\n"
-            "`{p}brand reset` — Reset server branding to defaults"
+            "`{p}branding` (`{p}brand`) — View current per-server branding settings\n"
+            "`{p}branding name <text>` • `{p}branding font <style>` — Nickname & Unicode font\n"
+            "`{p}branding avatar <url/file>` (`pfp`) • `{p}branding banner <url/file>`\n"
+            "`{p}branding bio <text>` • `{p}branding color <hex>` • `{p}branding reset`"
         ),
     ),
     HelpModule(
@@ -185,19 +185,8 @@ for _mod in HELP_MODULES:
         MODULE_ALIAS_MAP[_alias.lower()] = _mod.key
 
 
-def _default_include_branding() -> bool:
-    try:
-        from main import ENABLE_BRANDING
-        return bool(ENABLE_BRANDING)
-    except Exception:
-        return False
-
-
 def _active_modules(include_branding: bool | None = None) -> tuple[HelpModule, ...]:
-    show_branding = _default_include_branding() if include_branding is None else include_branding
-    if show_branding:
-        return HELP_MODULES
-    return tuple(m for m in HELP_MODULES if m.key != "branding")
+    return HELP_MODULES
 
 
 def resolve_help_module_key(
@@ -211,12 +200,7 @@ def resolve_help_module_key(
     cleaned = " ".join(raw.strip().lower().split())
     if not cleaned:
         return "overview"
-    resolved = MODULE_ALIAS_MAP.get(cleaned, "overview")
-    if resolved == "branding" and not (
-        _default_include_branding() if include_branding is None else include_branding
-    ):
-        return "overview"
-    return resolved
+    return MODULE_ALIAS_MAP.get(cleaned, "overview")
 
 
 class HelpModuleSelect(discord.ui.Select):

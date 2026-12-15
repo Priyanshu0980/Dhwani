@@ -338,6 +338,55 @@ class UtilityCog(commands.Cog, name="Utility"):
         )
 
     @commands.command(
+        name="sync",
+        description="Sync Dhwani's slash command tree globally and/or to this server (Bot Owner only).",
+    )
+    @commands.is_owner()
+    async def sync_commands_cmd(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        scope: str = "both",
+    ) -> None:
+        """Manually sync slash commands so newly enabled modules appear immediately."""
+        clean_scope = scope.strip().lower()
+        if clean_scope not in {"both", "global", "guild"}:
+            await send_error(
+                ctx,
+                f"{e('dw_error')} Invalid Sync Scope",
+                "Use `?sync`, `?sync guild`, or `?sync global`.",
+            )
+            return
+
+        global_count: int | None = None
+        guild_count: int | None = None
+        try:
+            if clean_scope in {"both", "global"} or ctx.guild is None:
+                global_cmds = await ctx.bot.tree.sync()
+                global_count = len(global_cmds)
+            if ctx.guild is not None and clean_scope in {"both", "guild"}:
+                ctx.bot.tree.copy_global_to(guild=ctx.guild)
+                guild_cmds = await ctx.bot.tree.sync(guild=ctx.guild)
+                guild_count = len(guild_cmds)
+        except discord.HTTPException:
+            await send_error(
+                ctx,
+                f"{e('dw_error')} Slash Sync Failed",
+                "Discord rejected the slash command tree sync. Check logs and retry shortly.",
+            )
+            return
+
+        parts: list[str] = []
+        if global_count is not None:
+            parts.append(f"**{global_count}** global command(s)")
+        if guild_count is not None and ctx.guild is not None:
+            parts.append(f"**{guild_count}** command(s) in **{ctx.guild.name}**")
+        await send_success(
+            ctx,
+            f"{e('dw_success')} Slash Commands Synced",
+            f"Synced {' and '.join(parts)}.",
+        )
+
+    @commands.command(
         name="syncemojis",
         description="Re-sync Dhwani's dw_* Discord Application Emojis without restarting.",
     )

@@ -19,9 +19,8 @@ from utils.logging_hooks import register_logging_db
 from utils.permissions import NOT_FOUND_FIX_MSG, ROLE_HIERARCHY_FIX_MSG
 
 BOT_NAME = "Dhwani"
-ENABLE_BRANDING = False
 
-_CORE_EXTENSIONS: tuple[str, ...] = (
+INITIAL_EXTENSIONS: tuple[str, ...] = (
     "cogs.setup",
     "cogs.config",
     "cogs.help",
@@ -36,10 +35,7 @@ _CORE_EXTENSIONS: tuple[str, ...] = (
     "cogs.utility",
     "cogs.fun",
     "cogs.telemetry",
-)
-INITIAL_EXTENSIONS: tuple[str, ...] = (
-    *_CORE_EXTENSIONS,
-    *(("cogs.branding",) if ENABLE_BRANDING else ()),
+    "cogs.branding",
 )
 
 logger = logging.getLogger("dhwani")
