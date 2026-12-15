@@ -142,7 +142,7 @@ HELP_MODULES: tuple[HelpModule, ...] = (
         aliases=("branding", "brand"),
         commands_template=(
             "`{p}branding` (`{p}brand`) — View current per-server branding settings\n"
-            "`{p}branding name <text>` • `{p}branding font <style>` — Nickname & Unicode font\n"
+            "`{p}branding name <text>` • `{p}branding font <font> [effect] [color]`\n"
             "`{p}branding avatar <url/file>` (`pfp`) • `{p}branding banner <url/file>`\n"
             "`{p}branding bio <text>` • `{p}branding color <hex>` • `{p}branding reset`"
         ),
