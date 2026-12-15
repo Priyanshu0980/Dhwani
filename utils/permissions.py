@@ -129,6 +129,33 @@ async def is_any_mod_member(
     return bool(member_role_ids & chat_mod_ids)
 
 
+ROLE_HIERARCHY_FIX_MSG = (
+    "I don't have permission to manage that role. "
+    "Open **Server Settings → Roles** and drag **Dhwani** above the target role."
+)
+NOT_FOUND_FIX_MSG = (
+    "That channel, role, or message no longer exists. "
+    "Re-select a valid one or re-run `/config`."
+)
+
+
+def check_manageable_role(
+    guild: discord.Guild, role: discord.Role
+) -> tuple[bool, str]:
+    """Validate that *role* is assignable by Dhwani and return an exact fix step on failure."""
+    if role.is_default():
+        return False, "The `@everyone` role cannot be assigned or managed."
+    if role.managed:
+        return (
+            False,
+            "Bot or booster integration roles (`managed` roles) cannot be assigned manually.",
+        )
+    bot_member = guild.me
+    if bot_member is None or role >= bot_member.top_role:
+        return False, ROLE_HIERARCHY_FIX_MSG
+    return True, ""
+
+
 def check_perk_role_safety(
     guild: discord.Guild, role: discord.Role
 ) -> tuple[bool, str | None]:

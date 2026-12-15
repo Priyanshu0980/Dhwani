@@ -29,6 +29,7 @@ from utils.embeds import (
 )
 from utils.emojis import e
 from utils.permissions import (
+    check_manageable_role,
     check_perk_role_safety,
     is_bot_admin,
     is_management_member,
@@ -889,6 +890,45 @@ class ConfigCog(commands.Cog, name="Config"):
             ctx,
             "Jail Role Updated",
             f"Set {role.mention} as the server's **Jail Role** in **{ctx.guild.name}**.",
+        )
+
+    @config_group.command(
+        name="mute-role",
+        description="Set the @Muted role for mute rejoin persistence, or omit @role to view it.",
+    )
+    @app_commands.describe(role="Optional role to apply to muted members.")
+    async def config_mute_role(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        role: discord.Role | None = None,
+    ) -> None:
+        if not await self._require_config_access(ctx) or ctx.guild is None:
+            return
+
+        if role is None:
+            mute_role_id = await self.bot.db.get_muted_role_id(ctx.guild.id)
+            if mute_role_id is None:
+                desc = "No muted role is configured (fallback matches a role named `Muted` if present). Use `?config mute-role @role` to set one."
+            else:
+                resolved = ctx.guild.get_role(mute_role_id)
+                desc = (
+                    f"Current muted role: {resolved.mention}"
+                    if resolved
+                    else f"Configured muted role (`Deleted Role {mute_role_id}`) no longer exists. Set a new one with `?config mute-role @role`."
+                )
+            await send_info(ctx, f"Muted Role — {ctx.guild.name}", desc)
+            return
+
+        ok, err_msg = check_manageable_role(ctx.guild, role)
+        if not ok:
+            await send_error(ctx, "Invalid Muted Role", err_msg)
+            return
+
+        await self.bot.db.set_muted_role_id(ctx.guild.id, role.id)
+        await send_success(
+            ctx,
+            "Muted Role Updated",
+            f"Set {role.mention} as the server's **Muted Role** in **{ctx.guild.name}**.",
         )
 
     # ------------------------------------------------------------------

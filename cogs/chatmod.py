@@ -20,8 +20,10 @@ from utils.embeds import (
     send_info,
     send_success,
 )
-from utils.logging_hooks import log_chat_mod_action
+from utils.logging_hooks import log_chat_mod_action, log_mod_notice
 from utils.permissions import (
+    ROLE_HIERARCHY_FIX_MSG,
+    check_manageable_role,
     is_chat_mod_member,
     is_management_member,
     is_owner_or_server_admin,
@@ -472,12 +474,39 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             )
         if not guild.me.guild_permissions.manage_roles:
             return None, "Dhwani needs **Manage Roles** permission to jail or unjail members."
-        if guild.me.top_role <= jail_role:
-            return (
-                None,
-                f"Dhwani's highest role ({guild.me.top_role.mention}) must be positioned strictly above {jail_role.mention}.",
-            )
+        ok, hierarchy_err = check_manageable_role(guild, jail_role)
+        if not ok:
+            return None, hierarchy_err
         return jail_role, None
+
+    async def _resolve_muted_role(
+        self, guild: discord.Guild
+    ) -> tuple[discord.Role | None, bool, str | None]:
+        """Return (muted_role, was_explicit_id_missing, warning_message)."""
+        muted_role_id = await self.bot.db.get_muted_role_id(guild.id)
+        if muted_role_id is not None:
+            role = guild.get_role(muted_role_id)
+            if role is None:
+                return (
+                    None,
+                    True,
+                    "The configured Muted role no longer exists. Re-select one with `?config mute-role @role`.",
+                )
+            ok, err = check_manageable_role(guild, role)
+            if not ok:
+                return role, False, err
+            return role, False, None
+
+        fallback = discord.utils.find(
+            lambda r: not r.is_default() and not r.managed and r.name.lower() == "muted",
+            guild.roles,
+        )
+        if fallback is None:
+            return None, False, None
+        ok, err = check_manageable_role(guild, fallback)
+        if not ok:
+            return fallback, False, err
+        return fallback, False, None
 
     async def _apply_jail(
         self,
@@ -715,6 +744,25 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                     rec.guild_id,
                     err,
                 )
+
+        expired_mutes = await self.bot.db.get_expired_active_mutes(now)
+        for mrec in expired_mutes:
+            guild = self.bot.get_guild(mrec.guild_id)
+            if guild is not None:
+                muted_role, _, _ = await self._resolve_muted_role(guild)
+                member = guild.get_member(mrec.user_id)
+                if (
+                    member is not None
+                    and muted_role is not None
+                    and muted_role in member.roles
+                    and guild.me.guild_permissions.manage_roles
+                    and check_manageable_role(guild, muted_role)[0]
+                ):
+                    try:
+                        await member.remove_roles(muted_role, reason="Mute duration expired")
+                    except discord.HTTPException:
+                        pass
+            await self.bot.db.delete_active_mute(mrec.guild_id, mrec.user_id)
 
     @jail_expiry_loop.before_loop
     async def _before_jail_expiry_loop(self) -> None:
@@ -1048,6 +1096,24 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             return
 
         expires_at = int(time.time()) + secs
+        muted_role, _, warn_err = await self._resolve_muted_role(ctx.guild)
+        if (
+            muted_role is not None
+            and warn_err is None
+            and ctx.guild.me.guild_permissions.manage_roles
+            and muted_role not in member.roles
+        ):
+            try:
+                await member.add_roles(muted_role, reason=f"mute by {ctx.author}: {clean_reason}")
+            except discord.HTTPException:
+                pass
+        await self.bot.db.upsert_active_mute(
+            ctx.guild.id,
+            member.id,
+            expires_at,
+            ctx.author.id,
+            clean_reason,
+        )
         await self.bot.db.add_chat_punishment_history(
             ctx.guild.id,
             member.id,
@@ -1113,7 +1179,10 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 "Dhwani needs **Moderate Members** permission.",
             )
             return
-        if not member.is_timed_out():
+        active_mute_rec = await self.bot.db.get_active_mute(ctx.guild.id, member.id)
+        muted_role, _, warn_err = await self._resolve_muted_role(ctx.guild)
+        has_muted_role = muted_role is not None and muted_role in member.roles
+        if not member.is_timed_out() and active_mute_rec is None and not has_muted_role:
             await send_error(
                 ctx,
                 "Not Muted",
@@ -1123,7 +1192,18 @@ class ChatModCog(commands.Cog, name="ChatMod"):
 
         clean_reason = reason.strip()[:200] or DEFAULT_REASON
         try:
-            await member.timeout(None, reason=f"unmute by {ctx.author}: {clean_reason}")
+            if member.is_timed_out():
+                await member.timeout(None, reason=f"unmute by {ctx.author}: {clean_reason}")
+            if (
+                has_muted_role
+                and muted_role is not None
+                and warn_err is None
+                and ctx.guild.me.guild_permissions.manage_roles
+            ):
+                await member.remove_roles(muted_role, reason=f"unmute by {ctx.author}: {clean_reason}")
+        except discord.Forbidden:
+            await send_error(ctx, "Unmute Failed", ROLE_HIERARCHY_FIX_MSG)
+            return
         except discord.HTTPException as exc:
             await send_error(
                 ctx,
@@ -1131,6 +1211,8 @@ class ChatModCog(commands.Cog, name="ChatMod"):
                 f"Could not unmute {member.mention}: {exc}",
             )
             return
+
+        await self.bot.db.delete_active_mute(ctx.guild.id, member.id)
 
         await self.bot.db.add_chat_punishment_history(
             ctx.guild.id, member.id, "unmute", ctx.author.id, None, clean_reason
@@ -1682,6 +1764,117 @@ class ChatModCog(commands.Cog, name="ChatMod"):
             "Channel Unlocked",
             f"Unlocked {channel.mention} — `@everyone` message permissions restored to default.",
         )
+
+    # ------------------------------------------------------------------
+    # Rejoin Persistence Listener (Jailed & Muted)
+    # ------------------------------------------------------------------
+
+    @commands.Cog.listener()
+    async def on_member_join(self, member: discord.Member) -> None:
+        """Re-apply active jail or unexpired mute restrictions if a member rejoins."""
+        if member.bot:
+            return
+        guild = member.guild
+        now = int(time.time())
+
+        # 1. Active Jail Persistence
+        jail_rec = await self.bot.db.get_active_jail(guild.id, member.id)
+        if jail_rec is not None:
+            if jail_rec.expires_at is not None and jail_rec.expires_at <= now:
+                await self.bot.db.delete_active_jail(guild.id, member.id)
+            else:
+                jail_role_id = await self.bot.db.get_jail_role_id(guild.id)
+                jail_role = guild.get_role(jail_role_id) if jail_role_id is not None else None
+                if jail_role is None:
+                    await log_mod_notice(
+                        guild,
+                        "Rejoin Jail Warning",
+                        f"{member.mention} rejoined while jailed, but the configured Jailed role no longer exists.",
+                        is_warning=True,
+                        db=self.bot.db,
+                    )
+                else:
+                    ok, hierarchy_err = check_manageable_role(guild, jail_role)
+                    if not ok:
+                        await log_mod_notice(
+                            guild,
+                            "Rejoin Jail Warning",
+                            f"{member.mention} rejoined while jailed, but could not re-apply {jail_role.mention}: {hierarchy_err}",
+                            is_warning=True,
+                            db=self.bot.db,
+                        )
+                    else:
+                        try:
+                            await member.add_roles(
+                                jail_role, reason="Rejoin jail persistence"
+                            )
+                            await log_mod_notice(
+                                guild,
+                                "Jail Re-Applied on Rejoin",
+                                f"{member.mention} rejoined while jailed and had {jail_role.mention} re-applied.",
+                                is_warning=False,
+                                db=self.bot.db,
+                            )
+                        except (discord.Forbidden, discord.HTTPException):
+                            await log_mod_notice(
+                                guild,
+                                "Rejoin Jail Warning",
+                                f"{member.mention} rejoined while jailed, but Dhwani lacked permission to assign {jail_role.mention}.",
+                                is_warning=True,
+                                db=self.bot.db,
+                            )
+
+        # 2. Unexpired Mute Persistence
+        mute_rec = await self.bot.db.get_active_mute(guild.id, member.id)
+        if mute_rec is not None:
+            if mute_rec.expires_at <= now:
+                await self.bot.db.delete_active_mute(guild.id, member.id)
+                return
+
+            muted_role, deleted_explicit, warn_err = await self._resolve_muted_role(guild)
+            role_reapplied = False
+            timeout_reapplied = False
+
+            if deleted_explicit or (muted_role is not None and warn_err is not None):
+                await log_mod_notice(
+                    guild,
+                    "Rejoin Mute Warning",
+                    f"{member.mention} rejoined while muted: {warn_err}",
+                    is_warning=True,
+                    db=self.bot.db,
+                )
+            elif muted_role is not None:
+                try:
+                    await member.add_roles(muted_role, reason="Rejoin mute persistence")
+                    role_reapplied = True
+                except (discord.Forbidden, discord.HTTPException):
+                    await log_mod_notice(
+                        guild,
+                        "Rejoin Mute Warning",
+                        f"{member.mention} rejoined while muted, but Dhwani could not assign {muted_role.mention}.",
+                        is_warning=True,
+                        db=self.bot.db,
+                    )
+
+            remaining_secs = min(MAX_TIMEOUT_SECONDS, max(60, mute_rec.expires_at - now))
+            if guild.me.guild_permissions.moderate_members:
+                try:
+                    await member.timeout(
+                        datetime.timedelta(seconds=remaining_secs),
+                        reason="Rejoin mute persistence",
+                    )
+                    timeout_reapplied = True
+                except discord.HTTPException:
+                    pass
+
+            if role_reapplied or timeout_reapplied:
+                await log_mod_notice(
+                    guild,
+                    "Mute Re-Applied on Rejoin",
+                    f"{member.mention} rejoined while muted and had their restriction re-applied.",
+                    is_warning=False,
+                    db=self.bot.db,
+                )
 
 
 async def setup(bot: DhwaniBot) -> None:

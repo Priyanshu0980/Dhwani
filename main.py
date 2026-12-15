@@ -11,10 +11,12 @@ from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 
+from cogs.telemetry import register_telemetry_db
 from database import DEFAULT_PREFIX, Database
 from utils.embeds import COLOR_ERROR, register_branding_db, send_card, send_error
 from utils.emojis import get_emoji, sync_application_emojis
 from utils.logging_hooks import register_logging_db
+from utils.permissions import NOT_FOUND_FIX_MSG, ROLE_HIERARCHY_FIX_MSG
 
 BOT_NAME = "Dhwani"
 ENABLE_BRANDING = False
@@ -24,6 +26,7 @@ _CORE_EXTENSIONS: tuple[str, ...] = (
     "cogs.config",
     "cogs.help",
     "cogs.roles",
+    "cogs.autoroles",
     "cogs.vc",
     "cogs.tempvoice",
     "cogs.chatmod",
@@ -32,6 +35,7 @@ _CORE_EXTENSIONS: tuple[str, ...] = (
     "cogs.afk",
     "cogs.utility",
     "cogs.fun",
+    "cogs.telemetry",
 )
 INITIAL_EXTENSIONS: tuple[str, ...] = (
     *_CORE_EXTENSIONS,
@@ -79,6 +83,7 @@ class DhwaniBot(commands.Bot):
         self.db = db
         register_branding_db(db)
         register_logging_db(db)
+        register_telemetry_db(db)
         self.default_status_text = (
             os.getenv("BOT_STATUS_TEXT", "music & vibes | ?help").strip()
             or "music & vibes | ?help"
@@ -192,6 +197,7 @@ class DhwaniBot(commands.Bot):
         finally:
             register_branding_db(None)
             register_logging_db(None)
+            register_telemetry_db(None)
             await self.db.close()
 
     async def on_ready(self) -> None:
@@ -205,6 +211,18 @@ class DhwaniBot(commands.Bot):
         )
         await self.set_default_presence()
 
+    @staticmethod
+    def _unwrap_error(error: BaseException) -> BaseException:
+        seen: set[int] = set()
+        cur: BaseException = error
+        while id(cur) not in seen:
+            seen.add(id(cur))
+            nxt = getattr(cur, "original", None) or getattr(cur, "__cause__", None)
+            if nxt is None:
+                break
+            cur = nxt
+        return cur
+
     async def on_command_error(
         self,
         ctx: commands.Context[DhwaniBot],
@@ -214,7 +232,7 @@ class DhwaniBot(commands.Bot):
         if isinstance(error, commands.CommandNotFound):
             return
 
-        orig = getattr(error, "original", error)
+        orig = self._unwrap_error(error)
         if isinstance(error, commands.NoPrivateMessage):
             message = "This command can only be used inside a server."
         elif isinstance(error, commands.MissingRequiredArgument):
@@ -232,6 +250,25 @@ class DhwaniBot(commands.Bot):
             except discord.HTTPException:
                 logger.debug("Could not send error response for command %s.", ctx.command)
             return
+        elif isinstance(orig, commands.MemberNotFound):
+            err_icon = get_emoji("dw_error", guild=ctx.guild)
+            try:
+                await send_card(
+                    ctx,
+                    title=f"{err_icon} Member Not Found",
+                    description=f"Could not find **{orig.argument}** in this server.",
+                    color=COLOR_ERROR,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException:
+                logger.debug("Could not send error response for command %s.", ctx.command)
+            return
+        elif isinstance(orig, discord.NotFound):
+            message = NOT_FOUND_FIX_MSG
+        elif isinstance(orig, discord.Forbidden):
+            message = ROLE_HIERARCHY_FIX_MSG
+        elif isinstance(error, (commands.ChannelNotFound, commands.RoleNotFound, commands.MessageNotFound)):
+            message = NOT_FOUND_FIX_MSG
         elif isinstance(error, commands.BadArgument):
             message = f"Invalid argument: {error}"
         elif isinstance(error, commands.MissingPermissions):
@@ -252,7 +289,6 @@ class DhwaniBot(commands.Bot):
             )
             message = f"{self.bot_name} ran into an unexpected error while running that command."
 
-        footer_scope = ctx.guild.name if ctx.guild else "DM"
         try:
             await send_error(
                 ctx,
@@ -268,7 +304,7 @@ class DhwaniBot(commands.Bot):
         error: app_commands.AppCommandError,
     ) -> None:
         """Global public error handler for slash commands."""
-        orig_cause = getattr(error, "__cause__", None) or getattr(error, "original", None)
+        orig_cause = self._unwrap_error(error)
         if isinstance(orig_cause, commands.MemberNotFound):
             err_icon = get_emoji("dw_error", guild=interaction.guild)
             try:
@@ -282,7 +318,11 @@ class DhwaniBot(commands.Bot):
             except discord.HTTPException:
                 logger.debug("Could not send error response to interaction %s.", interaction.id)
             return
-        if isinstance(error, app_commands.NoPrivateMessage):
+        if isinstance(orig_cause, discord.NotFound):
+            message = NOT_FOUND_FIX_MSG
+        elif isinstance(orig_cause, discord.Forbidden):
+            message = ROLE_HIERARCHY_FIX_MSG
+        elif isinstance(error, app_commands.NoPrivateMessage):
             message = str(error) or "This command can only be used inside a server."
         elif isinstance(error, app_commands.MissingPermissions):
             missing = ", ".join(error.missing_permissions)
@@ -302,7 +342,6 @@ class DhwaniBot(commands.Bot):
             )
             message = f"{self.bot_name} ran into an unexpected error while running that command."
 
-        footer_scope = interaction.guild.name if interaction.guild else "DM"
         try:
             await send_error(
                 interaction,

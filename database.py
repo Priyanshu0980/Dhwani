@@ -2,17 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import json
 import logging
 import os
 import secrets
+import sqlite3
 import string
 import time
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypeVar
 
 import aiosqlite
+
+T = TypeVar("T")
 
 logger = logging.getLogger("dhwani.database")
 
@@ -177,6 +185,48 @@ class ActiveJailRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class ActiveMuteRecord:
+    """Active mute record persisted for timeout/role rejoin enforcement."""
+
+    guild_id: int
+    user_id: int
+    expires_at: int
+    actor_id: int
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class GuildEventRecord:
+    """Telemetry guild lifecycle/update event row."""
+
+    id: int
+    guild_id: int
+    guild_name: str
+    event_type: str
+    details: str
+    member_count: int
+    created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class VcRoleEntry:
+    """Per-guild voice auto-role binding."""
+
+    guild_id: int
+    target_type: Literal["humans", "bots"]
+    role_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class VanityRoleEntry:
+    """Per-guild custom-status vanity auto-role binding."""
+
+    guild_id: int
+    role_id: int
+    vanity_slug: str
+
+
+@dataclass(frozen=True, slots=True)
 class ChatHistoryRecord:
     """Permanent audit entry for chat moderation actions."""
 
@@ -253,6 +303,7 @@ class GuildSettings:
     proactive_enabled: bool = False
     role_log_channel_id: int | None = None
     jail_role_id: int | None = None
+    muted_role_id: int | None = None
     setup_complete: bool = False
     jail_channel_id: int | None = None
     punishment_log_channel_id: int | None = None
@@ -266,6 +317,10 @@ class Database:
         raw = db_path or os.getenv("DB_PATH", "").strip() or DEFAULT_DB_PATH
         self.db_path = Path(raw).resolve()
         self._conn: aiosqlite.Connection | None = None
+        self._write_lock = asyncio.Lock()
+        self._tx_depth: contextvars.ContextVar[int] = contextvars.ContextVar(
+            f"dhwani_db_tx_{id(self)}", default=0
+        )
         self._prefix_cache: dict[int, list[str]] = {}
         self._branding_cache: dict[int, GuildBranding] = {}
         self._setup_complete_cache: dict[int, bool] = {}
@@ -279,11 +334,79 @@ class Database:
             raise RuntimeError("Database connection has not been initialized.")
         return self._conn
 
+    @staticmethod
+    def _is_locked_error(exc: sqlite3.OperationalError) -> bool:
+        msg = str(exc).lower()
+        return "locked" in msg or "busy" in msg
+
+    async def run_with_retry(
+        self,
+        operation: Callable[[], Awaitable[T]],
+        *,
+        retries: int = 5,
+        base_delay: float = 0.05,
+    ) -> T:
+        """Retry transient SQLite lock contention without dropping writes."""
+        attempt = 0
+        while True:
+            try:
+                return await operation()
+            except sqlite3.OperationalError as exc:
+                if attempt + 1 >= retries or not self._is_locked_error(exc):
+                    raise
+                delay = base_delay * (2**attempt)
+                attempt += 1
+                logger.warning(
+                    "SQLite busy/locked (attempt %d/%d); retrying in %.2fs.",
+                    attempt,
+                    retries,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[aiosqlite.Connection]:
+        """Serialize multi-step SQLite writes with commit/rollback guarantees."""
+        depth = self._tx_depth.get()
+        if depth > 0:
+            yield self.conn
+            return
+
+        async with self._write_lock:
+            token = self._tx_depth.set(depth + 1)
+            try:
+                yield self.conn
+                await self.conn.commit()
+            except BaseException:
+                try:
+                    await self.conn.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                self._tx_depth.reset(token)
+
+    async def execute_write(
+        self,
+        fn: Callable[[aiosqlite.Connection], Awaitable[T]],
+        *,
+        retries: int = 5,
+    ) -> T:
+        """Run *fn(conn)* inside a serialized transaction with SQLite lock retry."""
+
+        async def _op() -> T:
+            async with self.transaction() as conn:
+                return await fn(conn)
+
+        return await self.run_with_retry(_op, retries=retries)
+
     async def connect(self) -> None:
         """Create data directory/database if needed and initialize schema."""
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = await aiosqlite.connect(self.db_path)
+        self._conn = await aiosqlite.connect(self.db_path, timeout=30.0)
         await self._conn.execute("PRAGMA journal_mode=WAL;")
+        await self._conn.execute("PRAGMA synchronous=NORMAL;")
+        await self._conn.execute("PRAGMA busy_timeout=5000;")
         await self._conn.execute("PRAGMA foreign_keys=ON;")
         await self._create_tables()
         await self._run_migrations()
@@ -354,6 +477,7 @@ class Database:
                 guild_id                  INTEGER PRIMARY KEY,
                 role_log_channel_id       INTEGER DEFAULT NULL,
                 jail_role_id              INTEGER DEFAULT NULL,
+                muted_role_id             INTEGER DEFAULT NULL,
                 setup_complete            INTEGER NOT NULL DEFAULT 0,
                 jail_channel_id           INTEGER DEFAULT NULL,
                 punishment_log_channel_id INTEGER DEFAULT NULL,
@@ -542,6 +666,68 @@ class Database:
                 PRIMARY KEY (guild_id, user_id)
             );
 
+            CREATE TABLE IF NOT EXISTS active_mutes (
+                guild_id   INTEGER NOT NULL,
+                user_id    INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                actor_id   INTEGER NOT NULL,
+                reason     TEXT NOT NULL,
+                PRIMARY KEY (guild_id, user_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS bot_settings (
+                key   TEXT PRIMARY KEY,
+                value TEXT DEFAULT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS telemetry_guild_events (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id     INTEGER NOT NULL,
+                guild_name   TEXT NOT NULL,
+                event_type   TEXT NOT NULL,
+                details      TEXT NOT NULL DEFAULT '',
+                member_count INTEGER NOT NULL DEFAULT 0,
+                created_at   TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_telemetry_guild_events_created
+                ON telemetry_guild_events (id DESC);
+
+            CREATE TABLE IF NOT EXISTS telemetry_daily_usage (
+                date         TEXT NOT NULL,
+                guild_id     INTEGER NOT NULL,
+                command_name TEXT NOT NULL,
+                count        INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (date, guild_id, command_name)
+            );
+
+            CREATE TABLE IF NOT EXISTS premium_guilds (
+                guild_id   INTEGER PRIMARY KEY,
+                tier       TEXT NOT NULL DEFAULT 'pro',
+                expires_at TEXT DEFAULT NULL,
+                granted_by INTEGER DEFAULT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS guild_vcroles (
+                guild_id    INTEGER NOT NULL,
+                target_type TEXT NOT NULL,
+                role_id     INTEGER NOT NULL,
+                PRIMARY KEY (guild_id, target_type, role_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS guild_tagroles (
+                guild_id INTEGER NOT NULL,
+                role_id  INTEGER NOT NULL,
+                PRIMARY KEY (guild_id, role_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS guild_vanityroles (
+                guild_id    INTEGER NOT NULL,
+                role_id     INTEGER NOT NULL,
+                vanity_slug TEXT NOT NULL,
+                PRIMARY KEY (guild_id, role_id)
+            );
+
             CREATE TABLE IF NOT EXISTS chat_punishment_history (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 guild_id    INTEGER NOT NULL,
@@ -596,6 +782,7 @@ class Database:
             guild_settings_cols = {row[1] for row in await cursor.fetchall()}
         for col_name, col_def in (
             ("jail_role_id", "INTEGER DEFAULT NULL"),
+            ("muted_role_id", "INTEGER DEFAULT NULL"),
             ("setup_complete", "INTEGER NOT NULL DEFAULT 0"),
             ("jail_channel_id", "INTEGER DEFAULT NULL"),
             ("punishment_log_channel_id", "INTEGER DEFAULT NULL"),
@@ -1127,10 +1314,19 @@ class Database:
     ) -> None:
         await self._set_guild_setting_col(guild_id, "jail_role_id", role_id)
 
+    async def get_muted_role_id(self, guild_id: int) -> int | None:
+        return await self._get_guild_setting_col(guild_id, "muted_role_id")
+
+    async def set_muted_role_id(
+        self, guild_id: int, role_id: int | None
+    ) -> None:
+        await self._set_guild_setting_col(guild_id, "muted_role_id", role_id)
+
     async def _get_guild_setting_col(self, guild_id: int, column: str) -> int | None:
         if column not in {
             "role_log_channel_id",
             "jail_role_id",
+            "muted_role_id",
             "setup_complete",
             "jail_channel_id",
             "punishment_log_channel_id",
@@ -1152,21 +1348,25 @@ class Database:
         if column not in {
             "role_log_channel_id",
             "jail_role_id",
+            "muted_role_id",
             "setup_complete",
             "jail_channel_id",
             "punishment_log_channel_id",
             "mod_log_channel_id",
         }:
             raise ValueError(f"Unsupported guild_settings column: {column}")
-        await self.conn.execute(
-            f"""
-            INSERT INTO guild_settings (guild_id, {column})
-            VALUES (?, ?)
-            ON CONFLICT(guild_id) DO UPDATE SET {column} = excluded.{column}
-            """,
-            (guild_id, value),
-        )
-        await self.conn.commit()
+
+        async def _write(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                f"""
+                INSERT INTO guild_settings (guild_id, {column})
+                VALUES (?, ?)
+                ON CONFLICT(guild_id) DO UPDATE SET {column} = excluded.{column}
+                """,
+                (guild_id, value),
+            )
+
+        await self.execute_write(_write)
 
     async def is_setup_complete(self, guild_id: int) -> bool:
         if guild_id in self._setup_complete_cache:
@@ -2021,19 +2221,22 @@ class Database:
         reason: str,
     ) -> None:
         encoded = json.dumps([int(rid) for rid in saved_role_ids])
-        await self.conn.execute(
-            """
-            INSERT INTO active_jails (guild_id, user_id, saved_role_ids, expires_at, actor_id, reason)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(guild_id, user_id) DO UPDATE SET
-                saved_role_ids = excluded.saved_role_ids,
-                expires_at = excluded.expires_at,
-                actor_id = excluded.actor_id,
-                reason = excluded.reason
-            """,
-            (guild_id, user_id, encoded, expires_at, actor_id, reason),
-        )
-        await self.conn.commit()
+
+        async def _write(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                """
+                INSERT INTO active_jails (guild_id, user_id, saved_role_ids, expires_at, actor_id, reason)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                    saved_role_ids = excluded.saved_role_ids,
+                    expires_at = excluded.expires_at,
+                    actor_id = excluded.actor_id,
+                    reason = excluded.reason
+                """,
+                (guild_id, user_id, encoded, expires_at, actor_id, reason),
+            )
+
+        await self.execute_write(_write)
 
     def _row_to_active_jail(self, r: aiosqlite.Row | tuple) -> ActiveJailRecord:
         try:
@@ -2068,15 +2271,17 @@ class Database:
     async def delete_active_jail(
         self, guild_id: int, user_id: int
     ) -> ActiveJailRecord | None:
-        record = await self.get_active_jail(guild_id, user_id)
-        if record is None:
-            return None
-        await self.conn.execute(
-            "DELETE FROM active_jails WHERE guild_id = ? AND user_id = ?",
-            (guild_id, user_id),
-        )
-        await self.conn.commit()
-        return record
+        async def _write(conn: aiosqlite.Connection) -> ActiveJailRecord | None:
+            record = await self.get_active_jail(guild_id, user_id)
+            if record is None:
+                return None
+            await conn.execute(
+                "DELETE FROM active_jails WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            )
+            return record
+
+        return await self.execute_write(_write)
 
     async def get_expired_active_jails(
         self, now_ts: int
@@ -2159,36 +2364,39 @@ class Database:
         created_at: int | None = None,
     ) -> str:
         ts = created_at if created_at is not None else int(time.time())
-        resolved_id = (
-            case_id.strip().upper()
-            if case_id
-            else await generate_unique_id(
-                self.conn,
-                "cases",
-                "case_id",
-                extra_checks=(("chat_warnings", "id"),),
+
+        async def _write(conn: aiosqlite.Connection) -> str:
+            resolved_id = (
+                case_id.strip().upper()
+                if case_id
+                else await generate_unique_id(
+                    conn,
+                    "cases",
+                    "case_id",
+                    extra_checks=(("chat_warnings", "id"),),
+                )
             )
-        )
-        await self.conn.execute(
-            """
-            INSERT INTO cases (
-                case_id, guild_id, module, action_type, target_id, actor_id, duration, reason, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                resolved_id,
-                guild_id,
-                module,
-                action_type,
-                target_id,
-                actor_id,
-                duration,
-                reason,
-                ts,
-            ),
-        )
-        await self.conn.commit()
-        return resolved_id
+            await conn.execute(
+                """
+                INSERT INTO cases (
+                    case_id, guild_id, module, action_type, target_id, actor_id, duration, reason, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    resolved_id,
+                    guild_id,
+                    module,
+                    action_type,
+                    target_id,
+                    actor_id,
+                    duration,
+                    reason,
+                    ts,
+                ),
+            )
+            return resolved_id
+
+        return await self.execute_write(_write)
 
     async def get_user_cases(
         self,
@@ -2440,43 +2648,45 @@ class Database:
             existing.log_channel_id if existing else None
         ) if log_channel_id is _UNSET else log_channel_id
 
-        await self.conn.execute(
-            """
-            INSERT INTO tempvc_config (
-                guild_id, creator_channel_id, category_id, default_name, default_limit,
-                interface_channel_id, interface_message_id, log_channel_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(guild_id) DO UPDATE SET
-                creator_channel_id   = excluded.creator_channel_id,
-                category_id          = excluded.category_id,
-                default_name         = excluded.default_name,
-                default_limit        = excluded.default_limit,
-                interface_channel_id = excluded.interface_channel_id,
-                interface_message_id = excluded.interface_message_id,
-                log_channel_id       = excluded.log_channel_id
-            """,
-            (
-                guild_id,
-                resolved_creator,
-                resolved_category,
-                resolved_name,
-                resolved_limit,
-                resolved_iface,
-                resolved_iface_msg,
-                resolved_log,
-            ),
-        )
-        await self.conn.commit()
-        return TempVcConfig(
-            guild_id=guild_id,
-            creator_channel_id=int(resolved_creator) if resolved_creator is not None else None,  # type: ignore[arg-type]
-            category_id=int(resolved_category) if resolved_category is not None else None,  # type: ignore[arg-type]
-            default_name=resolved_name,
-            default_limit=resolved_limit,
-            interface_channel_id=int(resolved_iface) if resolved_iface is not None else None,  # type: ignore[arg-type]
-            interface_message_id=int(resolved_iface_msg) if resolved_iface_msg is not None else None,  # type: ignore[arg-type]
-            log_channel_id=int(resolved_log) if resolved_log is not None else None,  # type: ignore[arg-type]
-        )
+        async def _write(conn: aiosqlite.Connection) -> TempVcConfig:
+            await conn.execute(
+                """
+                INSERT INTO tempvc_config (
+                    guild_id, creator_channel_id, category_id, default_name, default_limit,
+                    interface_channel_id, interface_message_id, log_channel_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id) DO UPDATE SET
+                    creator_channel_id   = excluded.creator_channel_id,
+                    category_id          = excluded.category_id,
+                    default_name         = excluded.default_name,
+                    default_limit        = excluded.default_limit,
+                    interface_channel_id = excluded.interface_channel_id,
+                    interface_message_id = excluded.interface_message_id,
+                    log_channel_id       = excluded.log_channel_id
+                """,
+                (
+                    guild_id,
+                    resolved_creator,
+                    resolved_category,
+                    resolved_name,
+                    resolved_limit,
+                    resolved_iface,
+                    resolved_iface_msg,
+                    resolved_log,
+                ),
+            )
+            return TempVcConfig(
+                guild_id=guild_id,
+                creator_channel_id=int(resolved_creator) if resolved_creator is not None else None,  # type: ignore[arg-type]
+                category_id=int(resolved_category) if resolved_category is not None else None,  # type: ignore[arg-type]
+                default_name=resolved_name,
+                default_limit=resolved_limit,
+                interface_channel_id=int(resolved_iface) if resolved_iface is not None else None,  # type: ignore[arg-type]
+                interface_message_id=int(resolved_iface_msg) if resolved_iface_msg is not None else None,  # type: ignore[arg-type]
+                log_channel_id=int(resolved_log) if resolved_log is not None else None,  # type: ignore[arg-type]
+            )
+
+        return await self.execute_write(_write)
 
     @staticmethod
     def _row_to_creator(row: tuple) -> TempVcCreator:
@@ -2528,54 +2738,60 @@ class Database:
         default_name: str = DEFAULT_TEMPVC_NAME,
         bitrate_kbps: int = DEFAULT_TEMPVC_BITRATE,
     ) -> TempVcCreator:
-        await self.conn.execute(
-            """
-            INSERT INTO tempvc_creators (
-                channel_id, guild_id, category_id, fallback_category_id,
-                default_limit, default_name, bitrate_kbps
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(channel_id) DO UPDATE SET
-                guild_id             = excluded.guild_id,
-                category_id          = excluded.category_id,
-                fallback_category_id = excluded.fallback_category_id,
-                default_limit        = excluded.default_limit,
-                default_name         = excluded.default_name,
-                bitrate_kbps         = excluded.bitrate_kbps
-            """,
-            (
-                channel_id,
-                guild_id,
-                category_id,
-                fallback_category_id,
-                default_limit,
-                default_name,
-                bitrate_kbps,
-            ),
-        )
-        await self.conn.commit()
+        async def _write(conn: aiosqlite.Connection) -> TempVcCreator:
+            await conn.execute(
+                """
+                INSERT INTO tempvc_creators (
+                    channel_id, guild_id, category_id, fallback_category_id,
+                    default_limit, default_name, bitrate_kbps
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(channel_id) DO UPDATE SET
+                    guild_id             = excluded.guild_id,
+                    category_id          = excluded.category_id,
+                    fallback_category_id = excluded.fallback_category_id,
+                    default_limit        = excluded.default_limit,
+                    default_name         = excluded.default_name,
+                    bitrate_kbps         = excluded.bitrate_kbps
+                """,
+                (
+                    channel_id,
+                    guild_id,
+                    category_id,
+                    fallback_category_id,
+                    default_limit,
+                    default_name,
+                    bitrate_kbps,
+                ),
+            )
+            return TempVcCreator(
+                channel_id=channel_id,
+                guild_id=guild_id,
+                category_id=category_id,
+                fallback_category_id=fallback_category_id,
+                default_limit=default_limit,
+                default_name=default_name,
+                bitrate_kbps=bitrate_kbps,
+            )
+
+        rec = await self.execute_write(_write)
         await self.preload_tempvc_cache()
-        return TempVcCreator(
-            channel_id=channel_id,
-            guild_id=guild_id,
-            category_id=category_id,
-            fallback_category_id=fallback_category_id,
-            default_limit=default_limit,
-            default_name=default_name,
-            bitrate_kbps=bitrate_kbps,
-        )
+        return rec
 
     async def delete_tempvc_creator(self, channel_id: int) -> bool:
-        cursor = await self.conn.execute(
-            "DELETE FROM tempvc_creators WHERE channel_id = ?",
-            (channel_id,),
-        )
-        await self.conn.execute(
-            "UPDATE tempvc_config SET creator_channel_id = NULL WHERE creator_channel_id = ?",
-            (channel_id,),
-        )
-        await self.conn.commit()
+        async def _write(conn: aiosqlite.Connection) -> bool:
+            cursor = await conn.execute(
+                "DELETE FROM tempvc_creators WHERE channel_id = ?",
+                (channel_id,),
+            )
+            await conn.execute(
+                "UPDATE tempvc_config SET creator_channel_id = NULL WHERE creator_channel_id = ?",
+                (channel_id,),
+            )
+            return (cursor.rowcount or 0) > 0
+
+        deleted = await self.execute_write(_write)
         await self.preload_tempvc_cache()
-        return (cursor.rowcount or 0) > 0
+        return deleted
 
     async def prune_deleted_tempvc_creators(
         self, guild_id: int, live_channel_ids: set[int]
@@ -2583,12 +2799,14 @@ class Database:
         creators = await self.get_tempvc_creators(guild_id)
         stale = [c.channel_id for c in creators if c.channel_id not in live_channel_ids]
         if stale:
-            for cid in stale:
-                await self.conn.execute(
-                    "DELETE FROM tempvc_creators WHERE channel_id = ?",
-                    (cid,),
-                )
-            await self.conn.commit()
+            async def _write(conn: aiosqlite.Connection) -> None:
+                for cid in stale:
+                    await conn.execute(
+                        "DELETE FROM tempvc_creators WHERE channel_id = ?",
+                        (cid,),
+                    )
+
+            await self.execute_write(_write)
             await self.preload_tempvc_cache()
         return stale
 
@@ -2741,60 +2959,63 @@ class Database:
         trusted_tuple = tuple(dict.fromkeys(int(u) for u in trusted_users))
         blocked_tuple = tuple(dict.fromkeys(int(u) for u in blocked_users))
         ts = int(time.time()) if created_at is None else int(created_at)
-        await self.conn.execute(
-            """
-            INSERT INTO active_tempvcs (
-                channel_id, guild_id, owner_id, creator_channel_id, waiting_channel_id,
-                interface_msg_id, chat_enabled, privacy_mode, is_locked, is_hidden,
-                trusted_users, blocked_users, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(channel_id) DO UPDATE SET
-                guild_id           = excluded.guild_id,
-                owner_id           = excluded.owner_id,
-                creator_channel_id = excluded.creator_channel_id,
-                waiting_channel_id = excluded.waiting_channel_id,
-                interface_msg_id   = excluded.interface_msg_id,
-                chat_enabled       = excluded.chat_enabled,
-                privacy_mode       = excluded.privacy_mode,
-                is_locked          = excluded.is_locked,
-                is_hidden          = excluded.is_hidden,
-                trusted_users      = excluded.trusted_users,
-                blocked_users      = excluded.blocked_users,
-                created_at         = excluded.created_at
-            """,
-            (
-                channel_id,
-                guild_id,
-                owner_id,
-                creator_channel_id,
-                waiting_channel_id,
-                interface_msg_id,
-                1 if chat_enabled else 0,
-                privacy_mode,
-                1 if is_locked else 0,
-                1 if is_hidden else 0,
-                json.dumps(list(trusted_tuple)),
-                json.dumps(list(blocked_tuple)),
-                ts,
-            ),
-        )
-        await self.conn.commit()
+        async def _write(conn: aiosqlite.Connection) -> ActiveTempVc:
+            await conn.execute(
+                """
+                INSERT INTO active_tempvcs (
+                    channel_id, guild_id, owner_id, creator_channel_id, waiting_channel_id,
+                    interface_msg_id, chat_enabled, privacy_mode, is_locked, is_hidden,
+                    trusted_users, blocked_users, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(channel_id) DO UPDATE SET
+                    guild_id           = excluded.guild_id,
+                    owner_id           = excluded.owner_id,
+                    creator_channel_id = excluded.creator_channel_id,
+                    waiting_channel_id = excluded.waiting_channel_id,
+                    interface_msg_id   = excluded.interface_msg_id,
+                    chat_enabled       = excluded.chat_enabled,
+                    privacy_mode       = excluded.privacy_mode,
+                    is_locked          = excluded.is_locked,
+                    is_hidden          = excluded.is_hidden,
+                    trusted_users      = excluded.trusted_users,
+                    blocked_users      = excluded.blocked_users,
+                    created_at         = excluded.created_at
+                """,
+                (
+                    channel_id,
+                    guild_id,
+                    owner_id,
+                    creator_channel_id,
+                    waiting_channel_id,
+                    interface_msg_id,
+                    1 if chat_enabled else 0,
+                    privacy_mode,
+                    1 if is_locked else 0,
+                    1 if is_hidden else 0,
+                    json.dumps(list(trusted_tuple)),
+                    json.dumps(list(blocked_tuple)),
+                    ts,
+                ),
+            )
+            return ActiveTempVc(
+                channel_id=channel_id,
+                guild_id=guild_id,
+                owner_id=owner_id,
+                creator_channel_id=creator_channel_id,
+                waiting_channel_id=waiting_channel_id,
+                interface_msg_id=interface_msg_id,
+                chat_enabled=chat_enabled,
+                privacy_mode=privacy_mode,
+                is_locked=is_locked,
+                is_hidden=is_hidden,
+                trusted_users=trusted_tuple,
+                blocked_users=blocked_tuple,
+                created_at=ts,
+            )
+
+        rec = await self.execute_write(_write)
         await self.preload_tempvc_cache()
-        return ActiveTempVc(
-            channel_id=channel_id,
-            guild_id=guild_id,
-            owner_id=owner_id,
-            creator_channel_id=creator_channel_id,
-            waiting_channel_id=waiting_channel_id,
-            interface_msg_id=interface_msg_id,
-            chat_enabled=chat_enabled,
-            privacy_mode=privacy_mode,
-            is_locked=is_locked,
-            is_hidden=is_hidden,
-            trusted_users=trusted_tuple,
-            blocked_users=blocked_tuple,
-            created_at=ts,
-        )
+        return rec
 
     async def update_active_tempvc(
         self,
@@ -2810,82 +3031,507 @@ class Database:
         trusted_users: tuple[int, ...] | list[int] | object = _UNSET,
         blocked_users: tuple[int, ...] | list[int] | object = _UNSET,
     ) -> ActiveTempVc | None:
-        existing = await self.get_active_tempvc(channel_id)
-        if existing is None:
-            return None
-        new_owner = existing.owner_id if owner_id is _UNSET else int(owner_id)  # type: ignore[arg-type]
-        new_waiting = (
-            existing.waiting_channel_id
-            if waiting_channel_id is _UNSET
-            else waiting_channel_id
-        )
-        new_iface_msg = (
-            existing.interface_msg_id
-            if interface_msg_id is _UNSET
-            else interface_msg_id
-        )
-        new_chat = existing.chat_enabled if chat_enabled is _UNSET else bool(chat_enabled)
-        new_privacy = (
-            existing.privacy_mode if privacy_mode is _UNSET else str(privacy_mode)
-        )
-        new_locked = existing.is_locked if is_locked is _UNSET else bool(is_locked)
-        new_hidden = existing.is_hidden if is_hidden is _UNSET else bool(is_hidden)
-        new_trusted = (
-            existing.trusted_users
-            if trusted_users is _UNSET
-            else tuple(dict.fromkeys(int(u) for u in trusted_users))  # type: ignore[union-attr]
-        )
-        new_blocked = (
-            existing.blocked_users
-            if blocked_users is _UNSET
-            else tuple(dict.fromkeys(int(u) for u in blocked_users))  # type: ignore[union-attr]
-        )
-        await self.conn.execute(
-            """
-            UPDATE active_tempvcs
-            SET owner_id = ?, waiting_channel_id = ?, interface_msg_id = ?,
-                chat_enabled = ?, privacy_mode = ?, is_locked = ?, is_hidden = ?,
-                trusted_users = ?, blocked_users = ?
-            WHERE channel_id = ?
-            """,
-            (
-                new_owner,
-                new_waiting,
-                new_iface_msg,
-                1 if new_chat else 0,
-                new_privacy,
-                1 if new_locked else 0,
-                1 if new_hidden else 0,
-                json.dumps(list(new_trusted)),
-                json.dumps(list(new_blocked)),
-                channel_id,
-            ),
-        )
-        await self.conn.commit()
-        await self.preload_tempvc_cache()
-        return ActiveTempVc(
-            channel_id=channel_id,
-            guild_id=existing.guild_id,
-            owner_id=new_owner,
-            creator_channel_id=existing.creator_channel_id,
-            waiting_channel_id=int(new_waiting) if new_waiting is not None else None,  # type: ignore[arg-type]
-            interface_msg_id=int(new_iface_msg) if new_iface_msg is not None else None,  # type: ignore[arg-type]
-            chat_enabled=new_chat,
-            privacy_mode=new_privacy,
-            is_locked=new_locked,
-            is_hidden=new_hidden,
-            trusted_users=new_trusted,
-            blocked_users=new_blocked,
-            created_at=existing.created_at,
-        )
+        async def _write(conn: aiosqlite.Connection) -> ActiveTempVc | None:
+            existing = await self.get_active_tempvc(channel_id)
+            if existing is None:
+                return None
+            new_owner = existing.owner_id if owner_id is _UNSET else int(owner_id)  # type: ignore[arg-type]
+            new_waiting = (
+                existing.waiting_channel_id
+                if waiting_channel_id is _UNSET
+                else waiting_channel_id
+            )
+            new_iface_msg = (
+                existing.interface_msg_id
+                if interface_msg_id is _UNSET
+                else interface_msg_id
+            )
+            new_chat = existing.chat_enabled if chat_enabled is _UNSET else bool(chat_enabled)
+            new_privacy = (
+                existing.privacy_mode if privacy_mode is _UNSET else str(privacy_mode)
+            )
+            new_locked = existing.is_locked if is_locked is _UNSET else bool(is_locked)
+            new_hidden = existing.is_hidden if is_hidden is _UNSET else bool(is_hidden)
+            new_trusted = (
+                existing.trusted_users
+                if trusted_users is _UNSET
+                else tuple(dict.fromkeys(int(u) for u in trusted_users))  # type: ignore[union-attr]
+            )
+            new_blocked = (
+                existing.blocked_users
+                if blocked_users is _UNSET
+                else tuple(dict.fromkeys(int(u) for u in blocked_users))  # type: ignore[union-attr]
+            )
+            await conn.execute(
+                """
+                UPDATE active_tempvcs
+                SET owner_id = ?, waiting_channel_id = ?, interface_msg_id = ?,
+                    chat_enabled = ?, privacy_mode = ?, is_locked = ?, is_hidden = ?,
+                    trusted_users = ?, blocked_users = ?
+                WHERE channel_id = ?
+                """,
+                (
+                    new_owner,
+                    new_waiting,
+                    new_iface_msg,
+                    1 if new_chat else 0,
+                    new_privacy,
+                    1 if new_locked else 0,
+                    1 if new_hidden else 0,
+                    json.dumps(list(new_trusted)),
+                    json.dumps(list(new_blocked)),
+                    channel_id,
+                ),
+            )
+            return ActiveTempVc(
+                channel_id=channel_id,
+                guild_id=existing.guild_id,
+                owner_id=new_owner,
+                creator_channel_id=existing.creator_channel_id,
+                waiting_channel_id=int(new_waiting) if new_waiting is not None else None,  # type: ignore[arg-type]
+                interface_msg_id=int(new_iface_msg) if new_iface_msg is not None else None,  # type: ignore[arg-type]
+                chat_enabled=new_chat,
+                privacy_mode=new_privacy,
+                is_locked=new_locked,
+                is_hidden=new_hidden,
+                trusted_users=new_trusted,
+                blocked_users=new_blocked,
+                created_at=existing.created_at,
+            )
+
+        updated = await self.execute_write(_write)
+        if updated is not None:
+            await self.preload_tempvc_cache()
+        return updated
 
     async def delete_active_tempvc(self, channel_id: int) -> None:
-        await self.conn.execute(
-            "DELETE FROM active_tempvcs WHERE channel_id = ?",
-            (channel_id,),
-        )
-        await self.conn.commit()
+        async def _write(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                "DELETE FROM active_tempvcs WHERE channel_id = ?",
+                (channel_id,),
+            )
+
+        await self.execute_write(_write)
         await self.preload_tempvc_cache()
+
+    # ------------------------------------------------------------------
+    # Active Mutes Persistence
+    # ------------------------------------------------------------------
+
+    async def upsert_active_mute(
+        self,
+        guild_id: int,
+        user_id: int,
+        expires_at: int,
+        actor_id: int,
+        reason: str,
+    ) -> None:
+        async def _write(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                """
+                INSERT INTO active_mutes (guild_id, user_id, expires_at, actor_id, reason)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                    expires_at = excluded.expires_at,
+                    actor_id   = excluded.actor_id,
+                    reason     = excluded.reason
+                """,
+                (guild_id, user_id, expires_at, actor_id, reason),
+            )
+
+        await self.execute_write(_write)
+
+    async def get_active_mute(
+        self, guild_id: int, user_id: int
+    ) -> ActiveMuteRecord | None:
+        async with self.conn.execute(
+            """
+            SELECT guild_id, user_id, expires_at, actor_id, reason
+            FROM active_mutes
+            WHERE guild_id = ? AND user_id = ?
+            LIMIT 1
+            """,
+            (guild_id, user_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        return ActiveMuteRecord(
+            guild_id=int(row[0]),
+            user_id=int(row[1]),
+            expires_at=int(row[2]),
+            actor_id=int(row[3]),
+            reason=str(row[4]),
+        )
+
+    async def delete_active_mute(self, guild_id: int, user_id: int) -> bool:
+        async def _write(conn: aiosqlite.Connection) -> bool:
+            cursor = await conn.execute(
+                "DELETE FROM active_mutes WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            )
+            return (cursor.rowcount or 0) > 0
+
+        return await self.execute_write(_write)
+
+    async def get_expired_active_mutes(self, now_ts: int) -> list[ActiveMuteRecord]:
+        async with self.conn.execute(
+            """
+            SELECT guild_id, user_id, expires_at, actor_id, reason
+            FROM active_mutes
+            WHERE expires_at <= ?
+            """,
+            (now_ts,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            ActiveMuteRecord(
+                guild_id=int(r[0]),
+                user_id=int(r[1]),
+                expires_at=int(r[2]),
+                actor_id=int(r[3]),
+                reason=str(r[4]),
+            )
+            for r in rows
+        ]
+
+    # ------------------------------------------------------------------
+    # Bot Settings, Telemetry & Premium Guilds
+    # ------------------------------------------------------------------
+
+    async def get_bot_setting(self, key: str) -> str | None:
+        async with self.conn.execute(
+            "SELECT value FROM bot_settings WHERE key = ? LIMIT 1",
+            (key,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return str(row[0]) if row and row[0] is not None else None
+
+    async def set_bot_setting(self, key: str, value: str | None) -> None:
+        async def _write(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                """
+                INSERT INTO bot_settings (key, value)
+                VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, value),
+            )
+
+        await self.execute_write(_write)
+
+    async def is_premium_guild(self, guild_id: int) -> bool:
+        async with self.conn.execute(
+            "SELECT expires_at FROM premium_guilds WHERE guild_id = ? LIMIT 1",
+            (guild_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            return False
+        raw_exp = row[0]
+        if not raw_exp:
+            return True
+        try:
+            exp_dt = datetime.fromisoformat(str(raw_exp))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            return exp_dt > datetime.now(timezone.utc)
+        except ValueError:
+            return True
+
+    async def set_premium_guild(
+        self,
+        guild_id: int,
+        *,
+        tier: str = "pro",
+        expires_at: str | None = None,
+        granted_by: int | None = None,
+    ) -> None:
+        async def _write(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                """
+                INSERT INTO premium_guilds (guild_id, tier, expires_at, granted_by)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(guild_id) DO UPDATE SET
+                    tier       = excluded.tier,
+                    expires_at = excluded.expires_at,
+                    granted_by = excluded.granted_by
+                """,
+                (guild_id, tier, expires_at, granted_by),
+            )
+
+        await self.execute_write(_write)
+
+    async def remove_premium_guild(self, guild_id: int) -> bool:
+        async def _write(conn: aiosqlite.Connection) -> bool:
+            cursor = await conn.execute(
+                "DELETE FROM premium_guilds WHERE guild_id = ?",
+                (guild_id,),
+            )
+            return (cursor.rowcount or 0) > 0
+
+        return await self.execute_write(_write)
+
+    async def list_premium_guild_ids(self) -> list[int]:
+        async with self.conn.execute(
+            "SELECT guild_id FROM premium_guilds"
+        ) as cursor:
+            rows = await cursor.fetchall()
+        result: list[int] = []
+        for r in rows:
+            gid = int(r[0])
+            if await self.is_premium_guild(gid):
+                result.append(gid)
+        return result
+
+    async def record_guild_event(
+        self,
+        *,
+        guild_id: int,
+        guild_name: str,
+        event_type: str,
+        details: str = "",
+        member_count: int = 0,
+        created_at: str | None = None,
+    ) -> None:
+        ts_iso = created_at or datetime.now(timezone.utc).isoformat()
+
+        async def _write(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                """
+                INSERT INTO telemetry_guild_events (
+                    guild_id, guild_name, event_type, details, member_count, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (guild_id, guild_name, event_type, details, member_count, ts_iso),
+            )
+
+        await self.execute_write(_write)
+
+    async def increment_daily_usage(
+        self,
+        *,
+        date_str: str,
+        guild_id: int,
+        command_name: str,
+    ) -> None:
+        async def _write(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                """
+                INSERT INTO telemetry_daily_usage (date, guild_id, command_name, count)
+                VALUES (?, ?, ?, 1)
+                ON CONFLICT(date, guild_id, command_name) DO UPDATE SET
+                    count = telemetry_daily_usage.count + 1
+                """,
+                (date_str, guild_id, command_name),
+            )
+
+        await self.execute_write(_write)
+
+    async def get_top_daily_usage(
+        self, date_str: str, *, limit: int = 5
+    ) -> list[tuple[str, int]]:
+        async with self.conn.execute(
+            """
+            SELECT command_name, SUM(count) AS total
+            FROM telemetry_daily_usage
+            WHERE date = ?
+            GROUP BY command_name
+            ORDER BY total DESC, command_name ASC
+            LIMIT ?
+            """,
+            (date_str, limit),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [(str(r[0]), int(r[1])) for r in rows]
+
+    async def get_recent_guild_events(self, *, limit: int = 5) -> list[GuildEventRecord]:
+        async with self.conn.execute(
+            """
+            SELECT id, guild_id, guild_name, event_type, details, member_count, created_at
+            FROM telemetry_guild_events
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            GuildEventRecord(
+                id=int(r[0]),
+                guild_id=int(r[1]),
+                guild_name=str(r[2]),
+                event_type=str(r[3]),
+                details=str(r[4] or ""),
+                member_count=int(r[5] or 0),
+                created_at=str(r[6]),
+            )
+            for r in rows
+        ]
+
+    # ------------------------------------------------------------------
+    # AutoRoles Persistence (VC Roles, Tag Roles, Vanity Roles)
+    # ------------------------------------------------------------------
+
+    async def get_vcroles(
+        self,
+        guild_id: int,
+        target_type: Literal["humans", "bots"] | None = None,
+    ) -> list[VcRoleEntry]:
+        if target_type is not None:
+            sql = (
+                "SELECT guild_id, target_type, role_id FROM guild_vcroles "
+                "WHERE guild_id = ? AND target_type = ? ORDER BY rowid ASC"
+            )
+            params: tuple = (guild_id, target_type)
+        else:
+            sql = (
+                "SELECT guild_id, target_type, role_id FROM guild_vcroles "
+                "WHERE guild_id = ? ORDER BY target_type ASC, rowid ASC"
+            )
+            params = (guild_id,)
+        async with self.conn.execute(sql, params) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            VcRoleEntry(
+                guild_id=int(r[0]),
+                target_type="bots" if str(r[1]) == "bots" else "humans",
+                role_id=int(r[2]),
+            )
+            for r in rows
+        ]
+
+    async def get_all_vcroles_guild_ids(self) -> list[int]:
+        async with self.conn.execute(
+            "SELECT DISTINCT guild_id FROM guild_vcroles"
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [int(r[0]) for r in rows]
+
+    async def count_vcroles(self, guild_id: int) -> int:
+        async with self.conn.execute(
+            "SELECT COUNT(*) FROM guild_vcroles WHERE guild_id = ?",
+            (guild_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return int(row[0]) if row else 0
+
+    async def add_vcrole(
+        self,
+        guild_id: int,
+        target_type: Literal["humans", "bots"],
+        role_id: int,
+    ) -> bool:
+        async def _write(conn: aiosqlite.Connection) -> bool:
+            cursor = await conn.execute(
+                """
+                INSERT OR IGNORE INTO guild_vcroles (guild_id, target_type, role_id)
+                VALUES (?, ?, ?)
+                """,
+                (guild_id, target_type, role_id),
+            )
+            return (cursor.rowcount or 0) > 0
+
+        return await self.execute_write(_write)
+
+    async def remove_vcrole(
+        self,
+        guild_id: int,
+        target_type: Literal["humans", "bots"],
+        role_id: int,
+    ) -> bool:
+        async def _write(conn: aiosqlite.Connection) -> bool:
+            cursor = await conn.execute(
+                """
+                DELETE FROM guild_vcroles
+                WHERE guild_id = ? AND target_type = ? AND role_id = ?
+                """,
+                (guild_id, target_type, role_id),
+            )
+            return (cursor.rowcount or 0) > 0
+
+        return await self.execute_write(_write)
+
+    async def get_tagroles(self, guild_id: int) -> list[int]:
+        async with self.conn.execute(
+            "SELECT role_id FROM guild_tagroles WHERE guild_id = ? ORDER BY rowid ASC",
+            (guild_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [int(r[0]) for r in rows]
+
+    async def get_all_tagrole_guild_ids(self) -> list[int]:
+        async with self.conn.execute(
+            "SELECT DISTINCT guild_id FROM guild_tagroles"
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [int(r[0]) for r in rows]
+
+    async def add_tagrole(self, guild_id: int, role_id: int) -> bool:
+        async def _write(conn: aiosqlite.Connection) -> bool:
+            cursor = await conn.execute(
+                "INSERT OR IGNORE INTO guild_tagroles (guild_id, role_id) VALUES (?, ?)",
+                (guild_id, role_id),
+            )
+            return (cursor.rowcount or 0) > 0
+
+        return await self.execute_write(_write)
+
+    async def remove_tagrole(self, guild_id: int, role_id: int) -> bool:
+        async def _write(conn: aiosqlite.Connection) -> bool:
+            cursor = await conn.execute(
+                "DELETE FROM guild_tagroles WHERE guild_id = ? AND role_id = ?",
+                (guild_id, role_id),
+            )
+            return (cursor.rowcount or 0) > 0
+
+        return await self.execute_write(_write)
+
+    async def get_vanityroles(self, guild_id: int) -> list[VanityRoleEntry]:
+        async with self.conn.execute(
+            """
+            SELECT guild_id, role_id, vanity_slug
+            FROM guild_vanityroles
+            WHERE guild_id = ?
+            ORDER BY rowid ASC
+            """,
+            (guild_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            VanityRoleEntry(
+                guild_id=int(r[0]),
+                role_id=int(r[1]),
+                vanity_slug=str(r[2]),
+            )
+            for r in rows
+        ]
+
+    async def add_vanityrole(
+        self, guild_id: int, role_id: int, vanity_slug: str
+    ) -> None:
+        async def _write(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                """
+                INSERT INTO guild_vanityroles (guild_id, role_id, vanity_slug)
+                VALUES (?, ?, ?)
+                ON CONFLICT(guild_id, role_id) DO UPDATE SET
+                    vanity_slug = excluded.vanity_slug
+                """,
+                (guild_id, role_id, vanity_slug),
+            )
+
+        await self.execute_write(_write)
+
+    async def remove_vanityrole(self, guild_id: int, role_id: int) -> bool:
+        async def _write(conn: aiosqlite.Connection) -> bool:
+            cursor = await conn.execute(
+                "DELETE FROM guild_vanityroles WHERE guild_id = ? AND role_id = ?",
+                (guild_id, role_id),
+            )
+            return (cursor.rowcount or 0) > 0
+
+        return await self.execute_write(_write)
 
     # ------------------------------------------------------------------
     # Aggregate Snapshot
@@ -2906,6 +3552,7 @@ class Database:
             proactive_enabled=await self.is_proactive_enabled(guild_id),
             role_log_channel_id=await self.get_role_log_channel_id(guild_id),
             jail_role_id=await self.get_jail_role_id(guild_id),
+            muted_role_id=await self.get_muted_role_id(guild_id),
             setup_complete=await self.is_setup_complete(guild_id),
             jail_channel_id=await self.get_jail_channel_id(guild_id),
             punishment_log_channel_id=await self.get_punishment_log_channel_id(guild_id),

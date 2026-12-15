@@ -313,3 +313,26 @@ async def log_chat_mod_action(
         details=details,
         db=db,
     )
+
+
+async def log_mod_notice(
+    guild: discord.Guild,
+    title: str,
+    description: str,
+    *,
+    is_warning: bool = False,
+    db: Database | None = None,
+) -> None:
+    """Send a compact notice/warning card to mod_log_channel_id (falling back to punishment log)."""
+    channel = await _resolve_mod_log_channel(guild, db)
+    if channel is None:
+        channel = await _resolve_punishment_log_channel(guild, db)
+    if channel is None:
+        return
+    try:
+        if is_warning:
+            await send_error(channel, title, description)
+        else:
+            await send_info(channel, title, description)
+    except discord.HTTPException:
+        logger.debug("Could not send mod notice in guild %s.", guild.id)

@@ -20,6 +20,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from utils.permissions import check_manageable_role  # noqa: F401
+
 logger = logging.getLogger("dhwani.resolvers")
 
 _MENTION_RE = re.compile(r"^<@!?(\d{15,21})>$")

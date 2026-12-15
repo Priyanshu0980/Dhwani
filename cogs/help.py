@@ -39,8 +39,8 @@ HELP_MODULES: tuple[HelpModule, ...] = (
             "`{p}config` — View Bot Admins, Management roles, and channels\n"
             "`{p}config bot-admin @user` • `{p}config management @role`\n"
             "`{p}config vc-mod [@role]` (`vcmod`) • `{p}config chat-mod [@role]` (`chatmod`)\n"
-            "`{p}config jail-role [@role]` • `{p}config jail/punishments/modlogs [#ch]`\n"
-            "`{p}prefix add/set/remove/list <prefix>`"
+            "`{p}config jail-role [@role]` • `{p}config mute-role [@role]`\n"
+            "`{p}config jail/punishments/modlogs [#ch]` • `{p}prefix add/set/remove/list`"
         ),
     ),
     HelpModule(
@@ -55,6 +55,18 @@ HELP_MODULES: tuple[HelpModule, ...] = (
             "`{p}config mod @role <name>` • `{p}config mod-list [@role]`\n"
             "`{p}config mod-add @role <names>` • `{p}config mod-remove @role <names>`\n"
             "`{p}config role @role [bind_name]` • `{p}config role-list`"
+        ),
+    ),
+    HelpModule(
+        key="autoroles",
+        emoji="🪪",
+        label="AutoRoles",
+        aliases=("autorole", "autoroles", "vcrole", "tagrole", "vanityrole"),
+        commands_template=(
+            "`{p}vcrole humans add/remove @role` • `{p}vcrole bots add/remove @role`\n"
+            "`{p}vcrole list` — View configured VC AutoRoles\n"
+            "`{p}tagrole add/remove @role` • `{p}tagrole refresh` • `{p}tagrole list`\n"
+            "`{p}vanityrole add @role [/slug]` • `{p}vanityrole remove @role` • `{p}vanityrole list`"
         ),
     ),
     HelpModule(

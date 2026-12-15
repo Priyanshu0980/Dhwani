@@ -22,6 +22,7 @@ from utils.embeds import (
 from utils.emojis import get_emoji
 from utils.logging_hooks import log_role_action
 from utils.permissions import (
+    ROLE_HIERARCHY_FIX_MSG,
     check_perk_role_safety,
     get_member_mod_role_ids,
     is_management_member,
@@ -212,7 +213,7 @@ class RoleActionView(discord.ui.View):
             await interaction.response.edit_message(
                 embed=error_embed(
                     "Permission Error",
-                    "Discord rejected the role update. Check Dhwani's role position.",
+                    ROLE_HIERARCHY_FIX_MSG,
                 ),
                 view=self,
             )
@@ -379,7 +380,7 @@ class RolesCog(commands.Cog, name="Roles"):
             await send_error(
                 message.channel,
                 "Permission Error",
-                f"Discord rejected the role update for {target_role.mention}. Check Dhwani's role position.",
+                ROLE_HIERARCHY_FIX_MSG,
             )
             return
         except discord.HTTPException as exc:
