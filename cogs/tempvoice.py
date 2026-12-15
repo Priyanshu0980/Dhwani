@@ -31,6 +31,7 @@ from utils.emojis import (
     partial_emoji,
     register_emoji_sync_hook,
 )
+from utils.resolvers import extract_explicit_member_id
 
 if TYPE_CHECKING:
     from database import ActiveTempVc, TempVcCreator
@@ -108,13 +109,35 @@ def _no_mentions() -> discord.AllowedMentions:
     return discord.AllowedMentions.none()
 
 
-def _resolve_bot_creator_mention(bot: DhwaniBot) -> str:
-    owner_id = bot.owner_id
-    if owner_id is None and bot.owner_ids:
-        owner_id = next(iter(bot.owner_ids))
-    if owner_id is None and bot.application and bot.application.owner:
-        owner_id = bot.application.owner.id
-    return f"<@{owner_id}>" if owner_id else "the bot administrator"
+async def _resolve_creator_channel_mention(
+    bot: DhwaniBot, interaction: discord.Interaction
+) -> str:
+    """Resolve the TempVoice creator hub channel mention (<#id>), never a user mention."""
+    guild = interaction.guild
+    record: ActiveTempVc | None = None
+    if interaction.channel_id is not None:
+        record = await bot.db.get_active_tempvc(interaction.channel_id)
+    if (
+        record is None
+        and isinstance(interaction.user, discord.Member)
+        and interaction.user.voice is not None
+        and interaction.user.voice.channel is not None
+    ):
+        record = await bot.db.get_active_tempvc(interaction.user.voice.channel.id)
+
+    if record is not None and record.creator_channel_id is not None:
+        cid = record.creator_channel_id
+        ch = guild.get_channel(cid) if guild is not None else bot.get_channel(cid)
+        if ch is not None:
+            return f"<#{cid}>"
+        return "the creator channel"
+
+    if guild is not None:
+        creators = await bot.db.get_tempvc_creators(guild.id)
+        live = [c for c in creators if guild.get_channel(c.channel_id) is not None]
+        if len(live) == 1:
+            return f"<#{live[0].channel_id}>"
+    return "the creator channel"
 
 
 def _resolve_category(
@@ -680,7 +703,7 @@ async def _send_followup(
 async def _send_feature_disabled(
     bot: DhwaniBot, interaction: discord.Interaction
 ) -> None:
-    creator_mention = _resolve_bot_creator_mention(bot)
+    creator_mention = await _resolve_creator_channel_mention(bot, interaction)
     await interaction.response.send_message(
         (
             "**Feature Disabled!**\n"
@@ -1104,6 +1127,66 @@ async def _action_trust(
     return True, f"Trusted {', '.join(applied)} in {vc.mention}."
 
 
+async def _resolve_user_label(
+    bot: DhwaniBot, guild: discord.Guild, uid: int, *, allow_fetch: bool = True
+) -> tuple[str, str]:
+    """Resolve (display_label, description) for a user ID via member cache, user cache, or API fetch."""
+    member = guild.get_member(uid)
+    if member is not None:
+        desc = "Dhwani Bot" if uid == guild.me.id else f"@{member.name}"
+        return member.display_name[:100], desc[:100]
+    user = bot.get_user(uid)
+    if user is None and allow_fetch:
+        try:
+            user = await bot.fetch_user(uid)
+        except (discord.NotFound, discord.HTTPException):
+            user = None
+    if user is not None:
+        return user.display_name[:100], f"@{user.name}"[:100]
+    return f"User {uid}", f"ID: {uid}"
+
+
+async def _action_untrust_ids(
+    bot: DhwaniBot,
+    vc: discord.VoiceChannel,
+    record: ActiveTempVc,
+    user_ids: Sequence[int],
+    *,
+    actor: discord.Member,
+) -> tuple[bool, str]:
+    trusted = set(record.trusted_users)
+    applied_ids: list[int] = []
+    for uid in user_ids:
+        if uid == record.owner_id:
+            continue
+        target_obj: discord.abc.Snowflake = vc.guild.get_member(uid) or discord.Object(id=uid)
+        try:
+            if uid not in record.blocked_users:
+                await vc.set_permissions(
+                    target_obj,
+                    overwrite=None,
+                    reason=f"TempVoice untrusted by {actor} ({actor.id})",
+                )
+            trusted.discard(uid)
+            applied_ids.append(uid)
+        except discord.HTTPException:
+            continue
+
+    if not applied_ids:
+        return False, "Could not untrust the selected user(s)."
+
+    await bot.db.update_active_tempvc(vc.id, trusted_users=tuple(trusted))
+    ts = int(time.time())
+    for uid in applied_ids:
+        await log_tempvc_event(
+            bot,
+            vc.guild,
+            f"{e('dw_tempvoice_untrust')} **Untrusted** <@{uid}> in {vc.mention} by {actor.mention} • <t:{ts}:t>",
+        )
+    mentions = ", ".join(f"<@{uid}>" for uid in applied_ids)
+    return True, f"Untrusted {mentions} in {vc.mention}."
+
+
 async def _action_untrust(
     bot: DhwaniBot,
     vc: discord.VoiceChannel,
@@ -1112,28 +1195,9 @@ async def _action_untrust(
     *,
     actor: discord.Member,
 ) -> tuple[bool, str]:
-    trusted = set(record.trusted_users)
-    applied: list[str] = []
-    for target in members:
-        if target.id == record.owner_id:
-            continue
-        try:
-            if target.id not in record.blocked_users:
-                await vc.set_permissions(
-                    target,
-                    overwrite=None,
-                    reason=f"TempVoice untrusted by {actor} ({actor.id})",
-                )
-            trusted.discard(target.id)
-            applied.append(target.mention)
-        except discord.HTTPException:
-            continue
-
-    if not applied:
-        return False, "Could not untrust the selected member(s)."
-
-    await bot.db.update_active_tempvc(vc.id, trusted_users=tuple(trusted))
-    return True, f"Untrusted {', '.join(applied)} in {vc.mention}."
+    return await _action_untrust_ids(
+        bot, vc, record, [m.id for m in members], actor=actor
+    )
 
 
 async def _action_invite(
@@ -1321,24 +1385,25 @@ async def _action_block(
     return True, f"Blocked {', '.join(m.mention for m in applied_members)} from {vc.mention}."
 
 
-async def _action_unblock(
+async def _action_unblock_ids(
     bot: DhwaniBot,
     vc: discord.VoiceChannel,
     record: ActiveTempVc,
-    members: Sequence[discord.Member],
+    user_ids: Sequence[int],
     *,
     actor: discord.Member,
 ) -> tuple[bool, str]:
     blocked = set(record.blocked_users)
-    applied_members: list[discord.Member] = []
-    for target in members:
-        if target.id == record.owner_id:
+    applied_ids: list[int] = []
+    for uid in user_ids:
+        if uid == record.owner_id:
             continue
-        is_dhwani = target.id == vc.guild.me.id
+        is_dhwani = uid == vc.guild.me.id
+        target_obj: discord.abc.Snowflake = vc.guild.get_member(uid) or discord.Object(id=uid)
         try:
             if is_dhwani:
                 await vc.set_permissions(
-                    target,
+                    vc.guild.me,
                     view_channel=True,
                     connect=True,
                     speak=True,
@@ -1352,27 +1417,41 @@ async def _action_unblock(
                 )
             else:
                 await vc.set_permissions(
-                    target,
+                    target_obj,
                     overwrite=None,
                     reason=f"TempVoice unblocked by {actor} ({actor.id})",
                 )
-            blocked.discard(target.id)
-            applied_members.append(target)
+            blocked.discard(uid)
+            applied_ids.append(uid)
         except discord.HTTPException:
             continue
 
-    if not applied_members:
+    if not applied_ids:
         return False, "Could not unblock the selected target(s)."
 
     await bot.db.update_active_tempvc(vc.id, blocked_users=tuple(blocked))
     ts = int(time.time())
-    for t_member in applied_members:
+    for uid in applied_ids:
         await log_tempvc_event(
             bot,
             vc.guild,
-            f"{e('dw_tempvoice_block')} **Unblocked** {t_member.mention} in {vc.mention} by {actor.mention} • <t:{ts}:t>",
+            f"{e('dw_tempvoice_block')} **Unblocked** <@{uid}> in {vc.mention} by {actor.mention} • <t:{ts}:t>",
         )
-    return True, f"Unblocked {', '.join(m.mention for m in applied_members)} in {vc.mention}."
+    mentions = ", ".join(f"<@{uid}>" for uid in applied_ids)
+    return True, f"Unblocked {mentions} in {vc.mention}."
+
+
+async def _action_unblock(
+    bot: DhwaniBot,
+    vc: discord.VoiceChannel,
+    record: ActiveTempVc,
+    members: Sequence[discord.Member],
+    *,
+    actor: discord.Member,
+) -> tuple[bool, str]:
+    return await _action_unblock_ids(
+        bot, vc, record, [m.id for m in members], actor=actor
+    )
 
 
 async def _action_claim(
@@ -1674,6 +1753,103 @@ class TempVoiceUserActionView(discord.ui.View):
                 placeholder=placeholder,
             )
         )
+
+
+class TempVoiceFilteredUserSelect(discord.ui.Select):
+    def __init__(
+        self,
+        *,
+        bot: DhwaniBot,
+        mode: Literal["untrust", "unblock"],
+        options: list[discord.SelectOption],
+        placeholder: str,
+    ) -> None:
+        super().__init__(
+            placeholder=placeholder,
+            min_values=1,
+            max_values=min(5, len(options)),
+            options=options,
+        )
+        self.bot = bot
+        self.mode = mode
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        resolved = await _resolve_active_for_interaction(self.bot, interaction)
+        if resolved is None:
+            return
+        vc, record, actor = resolved
+        target_ids = [int(v) for v in self.values if v.isdigit()]
+        if self.mode == "untrust":
+            title = f"{e('dw_tempvoice_untrust')} Untrusted"
+            ok, msg = await _action_untrust_ids(self.bot, vc, record, target_ids, actor=actor)
+        else:
+            title = f"{e('dw_tempvoice_unblock')} Unblocked"
+            ok, msg = await _action_unblock_ids(self.bot, vc, record, target_ids, actor=actor)
+        embed = (
+            success_embed(title, msg, guild_id=vc.guild.id)
+            if ok
+            else error_embed(f"{e('dw_error')} Action Failed", msg, guild_id=vc.guild.id)
+        )
+        await interaction.edit_original_response(embed=embed, view=None)
+
+
+class TempVoiceFilteredUserView(discord.ui.View):
+    def __init__(
+        self,
+        *,
+        bot: DhwaniBot,
+        mode: Literal["untrust", "unblock"],
+        options: list[discord.SelectOption],
+        placeholder: str,
+    ) -> None:
+        super().__init__(timeout=60)
+        self.add_item(
+            TempVoiceFilteredUserSelect(
+                bot=bot,
+                mode=mode,
+                options=options,
+                placeholder=placeholder,
+            )
+        )
+
+
+async def _build_filtered_user_options(
+    bot: DhwaniBot, guild: discord.Guild, user_ids: Sequence[int]
+) -> list[discord.SelectOption]:
+    options: list[discord.SelectOption] = []
+    for uid in list(user_ids)[:25]:
+        label, desc = await _resolve_user_label(bot, guild, uid, allow_fetch=True)
+        options.append(
+            discord.SelectOption(
+                label=label[:100],
+                value=str(uid),
+                description=desc[:100],
+            )
+        )
+    return options
+
+
+async def _resolve_target_id_from_vc_list(
+    bot: DhwaniBot,
+    guild: discord.Guild,
+    candidate_ids: Sequence[int],
+    raw_user: str,
+) -> int | None:
+    if not candidate_ids:
+        return None
+    explicit_id = extract_explicit_member_id(raw_user)
+    if explicit_id is not None:
+        return explicit_id if explicit_id in candidate_ids else None
+
+    query = raw_user.strip().lstrip("@").lower()
+    if not query:
+        return None
+    for uid in candidate_ids:
+        label, desc = await _resolve_user_label(bot, guild, uid, allow_fetch=False)
+        if query in label.lower() or query in desc.lower():
+            return uid
+    return None
 
 
 class TempVoiceKickSelect(discord.ui.Select):
@@ -2123,16 +2299,27 @@ class TempVoiceView(discord.ui.View):
         resolved = await _resolve_active_for_interaction(self.bot, interaction)
         if resolved is None:
             return
-        vc, _record, _actor = resolved
-        view = TempVoiceUserActionView(
+        vc, record, _actor = resolved
+        if not record.trusted_users:
+            await _send_followup(
+                interaction,
+                embed=error_embed(
+                    f"{e('dw_error')} No Trusted Users",
+                    "No users are currently trusted in this VC.",
+                    guild_id=vc.guild.id,
+                ),
+            )
+            return
+        options = await _build_filtered_user_options(self.bot, vc.guild, record.trusted_users)
+        view = TempVoiceFilteredUserView(
             bot=self.bot,
-            action_title=f"{e('dw_tempvoice_untrust')} Untrusted Members",
-            handler=lambda v, r, m, a: _action_untrust(self.bot, v, r, m, actor=a),
-            placeholder="Select 1–5 members to untrust...",
+            mode="untrust",
+            options=options,
+            placeholder="Select trusted user(s) to remove...",
         )
         await _send_followup(
             interaction,
-            embed=info_embed(f"{e('dw_tempvoice_untrust')} Untrust Members", "Select user(s) to remove trust.", guild_id=vc.guild.id),
+            embed=info_embed(f"{e('dw_tempvoice_untrust')} Untrust Members", "Select trusted user(s) to remove.", guild_id=vc.guild.id),
             view=view,
         )
 
@@ -2218,12 +2405,23 @@ class TempVoiceView(discord.ui.View):
         resolved = await _resolve_active_for_interaction(self.bot, interaction)
         if resolved is None:
             return
-        vc, _record, _actor = resolved
-        view = TempVoiceUserActionView(
+        vc, record, _actor = resolved
+        if not record.blocked_users:
+            await _send_followup(
+                interaction,
+                embed=error_embed(
+                    f"{e('dw_error')} No Blocked Users",
+                    "No users are currently blocked in this VC.",
+                    guild_id=vc.guild.id,
+                ),
+            )
+            return
+        options = await _build_filtered_user_options(self.bot, vc.guild, record.blocked_users)
+        view = TempVoiceFilteredUserView(
             bot=self.bot,
-            action_title=f"{e('dw_tempvoice_unblock')} Unblocked",
-            handler=lambda v, r, m, a: _action_unblock(self.bot, v, r, m, actor=a),
-            placeholder="Select member(s) or Dhwani to unblock...",
+            mode="unblock",
+            options=options,
+            placeholder="Select blocked target(s) to unblock...",
         )
         await _send_followup(
             interaction,
@@ -2489,21 +2687,83 @@ class TempVoiceCog(commands.Cog, name="TempVoice"):
         )
         await _send_followup(interaction, embed=embed)
 
+    async def _vc_list_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+        *,
+        mode: Literal["untrust", "unblock"],
+    ) -> list[app_commands.Choice[str]]:
+        guild = interaction.guild
+        if guild is None or not isinstance(interaction.user, discord.Member):
+            return []
+        vc, record, err_pair = await _lookup_active_vc_dual(
+            self.bot,
+            guild,
+            interaction.user,
+            interaction.channel_id,
+        )
+        if vc is None or record is None or err_pair is not None:
+            return []
+
+        ids = record.trusted_users if mode == "untrust" else record.blocked_users
+        q = current.strip().lower()
+        choices: list[app_commands.Choice[str]] = []
+        allow_fetch = len(ids) <= 10
+        for uid in ids:
+            label, desc = await _resolve_user_label(
+                self.bot, guild, uid, allow_fetch=allow_fetch
+            )
+            if not q or q in label.lower() or q in desc.lower() or q in str(uid):
+                choices.append(app_commands.Choice(name=label[:100], value=str(uid)))
+            if len(choices) >= 25:
+                break
+        return choices
+
     @user_group.command(name="unblock", description="Unblock a previously blocked member or Dhwani.")
-    @app_commands.describe(user="Member (or Dhwani) to unblock.")
-    async def slash_user_unblock(self, interaction: discord.Interaction, user: discord.Member) -> None:
+    @app_commands.describe(user="Select a blocked user from this VC (or enter ID / @mention).")
+    async def slash_user_unblock(self, interaction: discord.Interaction, user: str) -> None:
         await interaction.response.defer(ephemeral=True)
         resolved = await _resolve_active_for_interaction(self.bot, interaction)
         if resolved is None:
             return
         vc, record, actor = resolved
-        ok, msg = await _action_unblock(self.bot, vc, record, [user], actor=actor)
+        if not record.blocked_users:
+            await _send_followup(
+                interaction,
+                embed=error_embed(
+                    f"{e('dw_error')} No Blocked Users",
+                    "No users are currently blocked in this VC.",
+                    guild_id=vc.guild.id,
+                ),
+            )
+            return
+        target_id = await _resolve_target_id_from_vc_list(
+            self.bot, vc.guild, record.blocked_users, user
+        )
+        if target_id is None:
+            await _send_followup(
+                interaction,
+                embed=error_embed(
+                    f"{e('dw_error')} Not Blocked",
+                    "That user is not currently blocked in this VC.",
+                    guild_id=vc.guild.id,
+                ),
+            )
+            return
+        ok, msg = await _action_unblock_ids(self.bot, vc, record, [target_id], actor=actor)
         embed = (
             success_embed(f"{e('dw_tempvoice_unblock')} Unblocked", msg, guild_id=vc.guild.id)
             if ok
             else error_embed(f"{e('dw_error')} Unblock Failed", msg, guild_id=vc.guild.id)
         )
         await _send_followup(interaction, embed=embed)
+
+    @slash_user_unblock.autocomplete("user")
+    async def _autocomplete_unblock(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return await self._vc_list_autocomplete(interaction, current, mode="unblock")
 
     @user_group.command(name="trust", description="Trust a member so they can enter even when locked/hidden.")
     @app_commands.describe(user="Member to trust.")
@@ -2521,21 +2781,50 @@ class TempVoiceCog(commands.Cog, name="TempVoice"):
         )
         await _send_followup(interaction, embed=embed)
 
-    @user_group.command(name="untrust", description="Remove trust permissions from a member.")
-    @app_commands.describe(user="Member to untrust.")
-    async def slash_user_untrust(self, interaction: discord.Interaction, user: discord.Member) -> None:
+    @user_group.command(name="untrust", description="Remove trust permissions from a trusted user.")
+    @app_commands.describe(user="Select a trusted user from this VC (or enter ID / @mention).")
+    async def slash_user_untrust(self, interaction: discord.Interaction, user: str) -> None:
         await interaction.response.defer(ephemeral=True)
         resolved = await _resolve_active_for_interaction(self.bot, interaction)
         if resolved is None:
             return
         vc, record, actor = resolved
-        ok, msg = await _action_untrust(self.bot, vc, record, [user], actor=actor)
+        if not record.trusted_users:
+            await _send_followup(
+                interaction,
+                embed=error_embed(
+                    f"{e('dw_error')} No Trusted Users",
+                    "No users are currently trusted in this VC.",
+                    guild_id=vc.guild.id,
+                ),
+            )
+            return
+        target_id = await _resolve_target_id_from_vc_list(
+            self.bot, vc.guild, record.trusted_users, user
+        )
+        if target_id is None:
+            await _send_followup(
+                interaction,
+                embed=error_embed(
+                    f"{e('dw_error')} Not Trusted",
+                    "That user is not currently trusted in this VC.",
+                    guild_id=vc.guild.id,
+                ),
+            )
+            return
+        ok, msg = await _action_untrust_ids(self.bot, vc, record, [target_id], actor=actor)
         embed = (
             success_embed(f"{e('dw_tempvoice_untrust')} Untrusted", msg, guild_id=vc.guild.id)
             if ok
             else error_embed(f"{e('dw_error')} Untrust Failed", msg, guild_id=vc.guild.id)
         )
         await _send_followup(interaction, embed=embed)
+
+    @slash_user_untrust.autocomplete("user")
+    async def _autocomplete_untrust(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return await self._vc_list_autocomplete(interaction, current, mode="untrust")
 
     @user_group.command(name="invite", description="Grant access and DM a VC invite link to a member.")
     @app_commands.describe(user="Member to invite.")

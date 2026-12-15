@@ -161,8 +161,43 @@ class DhwaniBot(commands.Bot):
         await self.change_presence(status=discord.Status.online, activity=activity)
 
     async def setup_hook(self) -> None:
-        """Initialize database, sync application emojis, load cogs, and sync slash commands."""
+        """Initialize database, resolve team/owner IDs, sync emojis, load cogs, and sync commands."""
         await self.db.connect()
+
+        extra_owner_ids: set[int] = set()
+        for env_key in ("BOT_OWNER_ID", "OWNER_ID", "BOT_OWNER_IDS"):
+            raw_val = os.getenv(env_key, "")
+            for part in raw_val.replace(";", ",").split(","):
+                clean = part.strip()
+                if clean.isdigit() and int(clean) > 0:
+                    extra_owner_ids.add(int(clean))
+
+        if getattr(self.http, "token", None) or "application_info" in self.__dict__:
+            try:
+                app_info = await self.application_info()
+                team = getattr(app_info, "team", None)
+                if team is not None:
+                    self.owner_id = None
+                    self.owner_ids = {m.id for m in team.members} | extra_owner_ids
+                    logger.info(
+                        "Resolved %d bot owner ID(s) from Developer Team.",
+                        len(self.owner_ids),
+                    )
+                elif app_info.owner is not None:
+                    if extra_owner_ids:
+                        self.owner_id = None
+                        self.owner_ids = {app_info.owner.id} | extra_owner_ids
+                    else:
+                        self.owner_id = app_info.owner.id
+            except discord.HTTPException as exc:
+                logger.warning("Could not fetch application_info: %s", exc)
+                if extra_owner_ids:
+                    self.owner_id = None
+                    self.owner_ids = extra_owner_ids
+        elif extra_owner_ids:
+            self.owner_id = None
+            self.owner_ids = extra_owner_ids
+
         try:
             await sync_application_emojis(self)
         except discord.HTTPException as exc:
