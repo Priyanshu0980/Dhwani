@@ -184,6 +184,19 @@ def check_perk_role_safety(
     return True, None
 
 
+def validate_assignable_role(
+    guild: discord.Guild, role: discord.Role
+) -> tuple[bool, str]:
+    """Ensure *role* is safe and below Dhwani's hierarchy (rejects @everyone, managed, and dangerous perms)."""
+    ok_manage, manage_err = check_manageable_role(guild, role)
+    if not ok_manage:
+        return False, manage_err
+    ok_safe, safe_err = check_perk_role_safety(guild, role)
+    if not ok_safe:
+        return False, safe_err or "This role has dangerous permissions and cannot be self-assigned."
+    return True, ""
+
+
 def validate_management_hierarchy(
     guild: discord.Guild,
     role: discord.Role,
@@ -206,6 +219,19 @@ def validate_management_hierarchy(
                 f"Management role {role.mention} must be positioned strictly **above** Binded role {binded_role.mention}.",
             )
     return True, None
+
+
+def validate_assignable_role(
+    guild: discord.Guild, role: discord.Role
+) -> tuple[bool, str]:
+    """Ensure *role* is safe and below Dhwani's hierarchy (rejects @everyone, managed, and dangerous perms)."""
+    ok_manage, manage_err = check_manageable_role(guild, role)
+    if not ok_manage:
+        return False, manage_err
+    ok_safe, safe_err = check_perk_role_safety(guild, role)
+    if not ok_safe:
+        return False, safe_err or "This role has dangerous permissions and cannot be self-assigned."
+    return True, ""
 
 
 def validate_mod_hierarchy(
@@ -232,6 +258,19 @@ def validate_mod_hierarchy(
     return True, None
 
 
+def validate_assignable_role(
+    guild: discord.Guild, role: discord.Role
+) -> tuple[bool, str]:
+    """Ensure *role* is safe and below Dhwani's hierarchy (rejects @everyone, managed, and dangerous perms)."""
+    ok_manage, manage_err = check_manageable_role(guild, role)
+    if not ok_manage:
+        return False, manage_err
+    ok_safe, safe_err = check_perk_role_safety(guild, role)
+    if not ok_safe:
+        return False, safe_err or "This role has dangerous permissions and cannot be self-assigned."
+    return True, ""
+
+
 def validate_binded_hierarchy(
     guild: discord.Guild,
     role: discord.Role,
@@ -254,3 +293,16 @@ def validate_binded_hierarchy(
                 f"Binded role {role.mention} must be positioned strictly **below** Mod role {mod_role.mention}.",
             )
     return True, None
+
+
+def validate_assignable_role(
+    guild: discord.Guild, role: discord.Role
+) -> tuple[bool, str]:
+    """Ensure *role* is safe and below Dhwani's hierarchy (rejects @everyone, managed, and dangerous perms)."""
+    ok_manage, manage_err = check_manageable_role(guild, role)
+    if not ok_manage:
+        return False, manage_err
+    ok_safe, safe_err = check_perk_role_safety(guild, role)
+    if not ok_safe:
+        return False, safe_err or "This role has dangerous permissions and cannot be self-assigned."
+    return True, ""

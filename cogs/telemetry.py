@@ -12,6 +12,7 @@ from discord.ext import commands
 
 from utils.embeds import info_embed, send_error, send_info, send_success
 from utils.emojis import e
+from utils.resolvers import FlexibleMember
 
 if TYPE_CHECKING:
     from database import Database
@@ -385,6 +386,55 @@ class TelemetryCog(commands.Cog, name="Telemetry"):
                 f"{e('dw_info')} Premium Disabled",
                 f"Removed Dhwani Premium from {label}.",
             )
+
+    @botadmin_group.group(
+        name="ai",
+        description="Manage Dhwani AI overrides.",
+        invoke_without_command=True,
+    )
+    @commands.is_owner()
+    async def botadmin_ai(self, ctx: commands.Context[DhwaniBot]) -> None:
+        await send_info(
+            ctx,
+            f"{e('dw_info')} BotAdmin AI",
+            "Use `?botadmin ai unignore <member>` to clear AI abuse strikes and cooldowns.",
+        )
+
+    @botadmin_ai.command(
+        name="unignore",
+        description="Clear a member's AI abuse strikes and ignore timer immediately.",
+    )
+    @commands.is_owner()
+    @app_commands.describe(member="Member whose AI strikes and cooldown should be cleared.")
+    async def botadmin_ai_unignore(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        member: FlexibleMember,
+    ) -> None:
+        if ctx.guild is None:
+            await send_error(ctx, f"{e('dw_error')} Server Only", "Run this inside a server.")
+            return
+        from database import AiUserMemory as _MemCls
+
+        mem = await self.bot.db.get_ai_user_memory(ctx.guild.id, member.id)
+        await self.bot.db.save_ai_user_memory(
+            _MemCls(
+                guild_id=ctx.guild.id,
+                user_id=member.id,
+                affinity=max(0, mem.affinity),
+                strikes=0,
+                ignored_until=0.0,
+                last_mood="neutral",
+                facts=mem.facts,
+                interaction_count=mem.interaction_count,
+                updated_at=datetime.now(timezone.utc).timestamp(),
+            )
+        )
+        await send_success(
+            ctx,
+            f"{e('dw_success')} AI Unignored",
+            f"Cleared AI strikes and cooldown for {member.mention}.",
+        )
 
 
 async def setup(bot: DhwaniBot) -> None:

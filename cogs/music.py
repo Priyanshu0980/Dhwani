@@ -342,17 +342,42 @@ def _format_duration(seconds: int | None) -> str:
     return f"{minutes}:{secs:02d}"
 
 
+def format_track_link(
+    title: str,
+    url: str | None = None,
+    max_len: int = 80,
+) -> str:
+    """Sanitize a track title and format a safe clickable Discord Markdown link."""
+    clean = " ".join(
+        (title or "Unknown Track").replace("\r", " ").replace("\n", " ").split()
+    )
+    clean = clean.replace("[", "(").replace("]", ")")
+    if max_len > 3 and len(clean) > max_len:
+        clean = clean[: max_len - 3].rstrip() + "..."
+    elif max_len > 0 and len(clean) > max_len:
+        clean = clean[:max_len]
+
+    for ch in ("*", "_", "~", "`"):
+        clean = clean.replace(ch, f"\\{ch}")
+
+    if url and url.strip():
+        safe_url = (
+            url.strip()
+            .replace("(", "%28")
+            .replace(")", "%29")
+            .replace(" ", "%20")
+        )
+        return f"[{clean}]({safe_url})"
+    return clean
+
+
 def _format_track_card_content(
     track: Track,
     *,
     loop_mode: Literal["track", "queue"] | None = None,
 ) -> tuple[str, str]:
     """Format compact clickable title/artist body and duration footer for a music card."""
-    title_line = (
-        f"[{track.title}]({track.webpage_url})"
-        if track.webpage_url
-        else f"**{track.title}**"
-    )
+    title_line = format_track_link(track.title, track.webpage_url)
     body_lines = [title_line]
     if track.artist:
         body_lines.append(f"**Artist:** {track.artist}")
@@ -386,7 +411,13 @@ async def _send_now_playing_card(
     )
 
 
-def _build_skip_vote_description(track_title: str, cast: int, needed: int) -> str:
+def _build_skip_vote_description(
+    track_title: str,
+    cast: int,
+    needed: int,
+    *,
+    track_url: str | None = None,
+) -> str:
     """Format the two-emoji vote-skip status summary and progress bar."""
     up = e("dw_mus_vote_up")
     down = e("dw_mus_vote_down")
@@ -398,8 +429,9 @@ def _build_skip_vote_description(track_title: str, cast: int, needed: int) -> st
         slots = 10
         filled = round((clamped_cast / needed) * slots)
         bar = (up * filled) + (down * (slots - filled))
+    safe_track = format_track_link(track_title, track_url)
     return (
-        f"Voting to skip **{track_title}**\n"
+        f"Voting to skip {safe_track}\n"
         f"{up} **{clamped_cast}** Skip  •  {down} **{remaining}** Needed  (`{clamped_cast}/{needed}`)\n"
         f"{bar}"
     )
@@ -530,7 +562,7 @@ class SkipVoteView(discord.ui.View):
             await interaction.response.edit_message(
                 embed=success_embed(
                     f"{e('dw_mus_vote_up')} Vote Skip Passed",
-                    f"Reached **{needed}/{needed}** votes — skipped **{self.track.title}**.",
+                    f"Reached **{needed}/{needed}** votes — skipped {format_track_link(self.track.title, self.track.webpage_url)}.",
                 ),
                 view=self,
             )
@@ -540,7 +572,10 @@ class SkipVoteView(discord.ui.View):
             embed=info_embed(
                 f"{e('dw_mus_vote_up')} Vote to Skip",
                 _build_skip_vote_description(
-                    self.track.title, len(state.skip_votes), needed
+                    self.track.title,
+                    len(state.skip_votes),
+                    needed,
+                    track_url=self.track.webpage_url,
                 ),
             ),
             view=self,
@@ -569,7 +604,10 @@ class SkipVoteView(discord.ui.View):
             embed=info_embed(
                 f"{e('dw_mus_vote_up')} Vote to Skip",
                 _build_skip_vote_description(
-                    self.track.title, len(state.skip_votes), needed
+                    self.track.title,
+                    len(state.skip_votes),
+                    needed,
+                    track_url=self.track.webpage_url,
                 ),
             ),
             view=self,
@@ -2291,6 +2329,71 @@ class MusicCog(commands.Cog, name="Music"):
         else:
             self._schedule_prefetch(ctx.guild.id)
 
+    async def ai_play_for_member(
+        self,
+        guild: discord.Guild,
+        member: discord.Member,
+        text_channel: discord.abc.Messageable | None,
+        query: str,
+    ) -> tuple[bool, str]:
+        """Queue and start playback on behalf of *member* from the AI chat tool."""
+        voice_state = member.voice
+        if voice_state is None or voice_state.channel is None:
+            return False, "Join a voice channel first so I know where to join."
+
+        target_channel = voice_state.channel
+        existing_vc = guild.voice_client
+        was_connected = isinstance(existing_vc, discord.VoiceClient) and existing_vc.is_connected()
+
+        if was_connected and isinstance(existing_vc, discord.VoiceClient):
+            if existing_vc.channel != target_channel:
+                return False, f"I'm already in {existing_vc.channel.mention} right now."
+            vc = existing_vc
+        else:
+            if await self.bot.db.is_bot_blocked_in_tempvc(target_channel.id, guild.me.id):
+                return False, f"I'm blocked from joining {target_channel.mention}."
+            perms = target_channel.permissions_for(guild.me)
+            if not perms.connect or not perms.speak:
+                return False, f"I need Connect and Speak permissions in {target_channel.mention}."
+            try:
+                vc = await target_channel.connect(self_deaf=True)
+            except (discord.ClientException, discord.HTTPException, asyncio.TimeoutError):
+                return False, f"Could not connect to {target_channel.mention}."
+
+        state = self._get_state(guild.id)
+        ch_id = getattr(text_channel, "id", None)
+        if ch_id is not None:
+            state.text_channel_id = int(ch_id)
+        if not was_connected:
+            state.session_owner_id = member.id
+
+        remaining_slots = MAX_QUEUE_SIZE - len(state.queue)
+        if remaining_slots <= 0:
+            return False, f"The music queue is full ({MAX_QUEUE_SIZE} tracks)."
+
+        try:
+            tracks = await self._resolve_unified_tracks(query, member)
+        except MusicError as exc:
+            return False, str(exc)
+
+        added = tracks[:remaining_slots]
+        state.queue.extend(added)
+        self._cancel_inactivity_timer(state)
+
+        is_idle = not vc.is_playing() and not vc.is_paused()
+        if is_idle and state.current is not None:
+            state.current = None
+            state.skipping = False
+
+        if is_idle:
+            await self._play_next(guild.id)
+        else:
+            self._schedule_prefetch(guild.id)
+
+        if len(added) == 1:
+            return True, f"{added[0].title} ({added[0].artist or added[0].source})"
+        return True, f"Queued {len(added)} tracks"
+
     @commands.hybrid_command(name="pause", description="Pause the current track.")
     @commands.guild_only()
     async def pause(self, ctx: commands.Context[DhwaniBot]) -> None:
@@ -2368,6 +2471,12 @@ class MusicCog(commands.Cog, name="Music"):
 
         state = self._get_state(guild.id)
         skipped_title = state.current.title if state.current else "Current track"
+        skipped_url = state.current.webpage_url if state.current else None
+        skipped_link = (
+            format_track_link(skipped_title, skipped_url)
+            if state.current is not None
+            else "Current track"
+        )
 
         def _trigger_skip() -> None:
             state.skipping = True
@@ -2380,7 +2489,7 @@ class MusicCog(commands.Cog, name="Music"):
             await send_neutral(
                 ctx,
                 f"{e('dw_music_skip')} Track Skipped",
-                f"{e('dw_music_owner')} Skipped **{skipped_title}**.",
+                f"{e('dw_music_owner')} Skipped {skipped_link}.",
             )
             return
 
@@ -2402,7 +2511,7 @@ class MusicCog(commands.Cog, name="Music"):
             await send_success(
                 ctx,
                 f"{up_icon} Vote Skip Passed",
-                f"Reached **{needed}/{needed}** votes — skipped **{skipped_title}**.",
+                f"Reached **{needed}/{needed}** votes — skipped {skipped_link}.",
             )
             return
 
@@ -2417,7 +2526,10 @@ class MusicCog(commands.Cog, name="Music"):
             ctx,
             title=f"{up_icon} Vote to Skip",
             description=_build_skip_vote_description(
-                skipped_title, len(state.skip_votes), needed
+                skipped_title,
+                len(state.skip_votes),
+                needed,
+                track_url=skipped_url,
             ),
             color=COLOR_INFO,
             view=vote_view,
@@ -2544,13 +2656,13 @@ class MusicCog(commands.Cog, name="Music"):
             fields.append(
                 (
                     "Now Playing",
-                    f"**{state.current.title}** (`{_format_duration(state.current.duration)}`)",
+                    f"{format_track_link(state.current.title, state.current.webpage_url)} (`{_format_duration(state.current.duration)}`)",
                 )
             )
 
         if state.queue:
             preview_lines = [
-                f"`{idx}.` **{t.title}**"
+                f"`{idx}.` {format_track_link(t.title, t.webpage_url)}"
                 + (f" — *{t.artist}*" if t.artist else "")
                 + f" (`{_format_duration(t.duration)}`)"
                 for idx, t in enumerate(list(state.queue)[:10], start=1)

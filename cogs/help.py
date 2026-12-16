@@ -129,10 +129,11 @@ HELP_MODULES: tuple[HelpModule, ...] = (
         label="AI Chat",
         aliases=("ai", "aichat", "ai chat", "chatbot"),
         commands_template=(
-            "`/activate [channel]` — Enable selective AI replies in a channel\n"
-            "`/disable [channel]` — Disable auto-chiming in a channel\n"
-            "`/proactive <on|off>` — Toggle quiet-chat pings\n"
-            "Tag **@Dhwani**, reply to her, or say `dhwani` in chat anywhere."
+            "`{p}chat <message>` (`/chat`) — Talk directly with Dhwani\n"
+            "`/activate [channel]` • `/disable [channel]` • `/proactive <on|off>`\n"
+            "`{p}ai roles <add|remove|list>` (`/ai roles`) — Manage AI-assignable roles\n"
+            "`{p}chatconfig` (`/chat-config`) — Configure support, rules, lore & self-roles\n"
+            "Or ping **@Dhwani** / reply to her anywhere in chat."
         ),
     ),
     HelpModule(
@@ -164,8 +165,10 @@ HELP_MODULES: tuple[HelpModule, ...] = (
         key="utility",
         emoji="🔧",
         label="Utility",
-        aliases=("utility", "util", "utils", "nick", "afk"),
+        aliases=("utility", "util", "utils", "nick", "afk", "userinfo", "ui", "whois", "serverinfo", "si"),
         commands_template=(
+            "`{p}userinfo [@user/id]` (`{p}ui`, `{p}whois`) — Inspect profile, permissions, names & avatar\n"
+            "`{p}serverinfo` (`{p}si`) — View server stats, tag usage, channels & assets\n"
             "`{p}nick [@user] [name/reset]` — Change or reset nicknames\n"
             "`{p}afk [reason]` — Set AFK status with mention tracking\n"
             "`{p}avatar [@user]` (`{p}av`) • `{p}banner [@user]`\n"

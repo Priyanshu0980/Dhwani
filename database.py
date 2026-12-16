@@ -227,6 +227,33 @@ class VanityRoleEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class AiUserMemory:
+    """Per-guild AI relationship state, strikes, mood, and personal facts for a user."""
+
+    guild_id: int
+    user_id: int
+    affinity: int = 0
+    strikes: int = 0
+    ignored_until: float = 0.0
+    last_mood: str = "neutral"
+    facts: list[str] = field(default_factory=list)
+    interaction_count: int = 0
+    updated_at: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class AiGuildConfig:
+    """Per-guild AI support, lore, self-assignable roles, and proactive channels."""
+
+    guild_id: int
+    support_channel_id: int | None = None
+    rules_channel_id: int | None = None
+    custom_lore: str = ""
+    assignable_role_ids: list[int] = field(default_factory=list)
+    proactive_channels: list[int] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
 class ChatHistoryRecord:
     """Permanent audit entry for chat moderation actions."""
 
@@ -728,6 +755,28 @@ class Database:
                 PRIMARY KEY (guild_id, role_id)
             );
 
+            CREATE TABLE IF NOT EXISTS ai_user_memory (
+                guild_id          INTEGER NOT NULL,
+                user_id           INTEGER NOT NULL,
+                affinity          INTEGER NOT NULL DEFAULT 0,
+                strikes           INTEGER NOT NULL DEFAULT 0,
+                ignored_until     REAL NOT NULL DEFAULT 0,
+                last_mood         TEXT NOT NULL DEFAULT 'neutral',
+                facts_json        TEXT NOT NULL DEFAULT '[]',
+                interaction_count INTEGER NOT NULL DEFAULT 0,
+                updated_at        REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY (guild_id, user_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS ai_guild_config (
+                guild_id                INTEGER PRIMARY KEY,
+                support_channel_id      INTEGER DEFAULT NULL,
+                rules_channel_id        INTEGER DEFAULT NULL,
+                custom_lore             TEXT NOT NULL DEFAULT '',
+                assignable_role_ids     TEXT NOT NULL DEFAULT '[]',
+                proactive_channels_json TEXT NOT NULL DEFAULT '[]'
+            );
+
             CREATE TABLE IF NOT EXISTS chat_punishment_history (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 guild_id    INTEGER NOT NULL,
@@ -738,6 +787,18 @@ class Database:
                 reason      TEXT NOT NULL,
                 created_at  INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS user_name_history (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id   INTEGER NOT NULL,
+                user_id    INTEGER NOT NULL,
+                old_name   TEXT NOT NULL,
+                new_name   TEXT NOT NULL,
+                kind       TEXT NOT NULL,
+                changed_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_user_name_history_lookup
+                ON user_name_history (user_id, changed_at DESC);
             """
         )
         await self.conn.commit()
@@ -3532,6 +3593,347 @@ class Database:
             return (cursor.rowcount or 0) > 0
 
         return await self.execute_write(_write)
+
+    # ------------------------------------------------------------------
+    # AI Chat Memory, Affinity, Strikes & Server Configuration
+    # ------------------------------------------------------------------
+
+    async def ensure_ai_tables(self) -> None:
+        """Ensure AI memory and guild config tables exist."""
+
+        async def _write(conn: aiosqlite.Connection) -> None:
+            await conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS ai_user_memory (
+                    guild_id          INTEGER NOT NULL,
+                    user_id           INTEGER NOT NULL,
+                    affinity          INTEGER NOT NULL DEFAULT 0,
+                    strikes           INTEGER NOT NULL DEFAULT 0,
+                    ignored_until     REAL NOT NULL DEFAULT 0,
+                    last_mood         TEXT NOT NULL DEFAULT 'neutral',
+                    facts_json        TEXT NOT NULL DEFAULT '[]',
+                    interaction_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at        REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY (guild_id, user_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS ai_guild_config (
+                    guild_id                INTEGER PRIMARY KEY,
+                    support_channel_id      INTEGER DEFAULT NULL,
+                    rules_channel_id        INTEGER DEFAULT NULL,
+                    custom_lore             TEXT NOT NULL DEFAULT '',
+                    assignable_role_ids     TEXT NOT NULL DEFAULT '[]',
+                    proactive_channels_json TEXT NOT NULL DEFAULT '[]'
+                );
+                """
+            )
+
+        await self.execute_write(_write)
+
+    @staticmethod
+    def _decode_str_list(raw: str | None, *, limit: int = 10) -> list[str]:
+        if not raw:
+            return []
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError):
+            return []
+        if not isinstance(parsed, list):
+            return []
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in parsed:
+            clean = str(item).strip()
+            if clean and clean.lower() not in seen:
+                seen.add(clean.lower())
+                out.append(clean[:140])
+        return out[:limit]
+
+    @staticmethod
+    def _decode_int_list(raw: str | None) -> list[int]:
+        if not raw:
+            return []
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError):
+            return []
+        if not isinstance(parsed, list):
+            return []
+        out: list[int] = []
+        seen: set[int] = set()
+        for item in parsed:
+            try:
+                val = int(item)
+            except (ValueError, TypeError):
+                continue
+            if val not in seen:
+                seen.add(val)
+                out.append(val)
+        return out
+
+    async def get_ai_user_memory(self, guild_id: int, user_id: int) -> AiUserMemory:
+        async with self.conn.execute(
+            """
+            SELECT affinity, strikes, ignored_until, last_mood, facts_json, interaction_count, updated_at
+            FROM ai_user_memory
+            WHERE guild_id = ? AND user_id = ?
+            LIMIT 1
+            """,
+            (guild_id, user_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            legacy_facts = await self.get_user_facts(guild_id, user_id)
+            return AiUserMemory(guild_id=guild_id, user_id=user_id, facts=legacy_facts[:10])
+        return AiUserMemory(
+            guild_id=guild_id,
+            user_id=user_id,
+            affinity=int(row[0] or 0),
+            strikes=int(row[1] or 0),
+            ignored_until=float(row[2] or 0.0),
+            last_mood=str(row[3] or "neutral"),
+            facts=self._decode_str_list(str(row[4] or "[]"), limit=10),
+            interaction_count=int(row[5] or 0),
+            updated_at=float(row[6] or 0.0),
+        )
+
+    async def save_ai_user_memory(self, record: AiUserMemory) -> AiUserMemory:
+        facts_capped = self._decode_str_list(json.dumps(record.facts), limit=10)
+        encoded = json.dumps(facts_capped)
+        clamped_affinity = max(-100, min(100, int(record.affinity)))
+        updated_ts = float(record.updated_at or time.time())
+
+        async def _write(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                """
+                INSERT INTO ai_user_memory (
+                    guild_id, user_id, affinity, strikes, ignored_until,
+                    last_mood, facts_json, interaction_count, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                    affinity          = excluded.affinity,
+                    strikes           = excluded.strikes,
+                    ignored_until     = excluded.ignored_until,
+                    last_mood         = excluded.last_mood,
+                    facts_json        = excluded.facts_json,
+                    interaction_count = excluded.interaction_count,
+                    updated_at        = excluded.updated_at
+                """,
+                (
+                    record.guild_id,
+                    record.user_id,
+                    clamped_affinity,
+                    max(0, int(record.strikes)),
+                    float(record.ignored_until),
+                    record.last_mood.strip() or "neutral",
+                    encoded,
+                    max(0, int(record.interaction_count)),
+                    updated_ts,
+                ),
+            )
+
+        await self.execute_write(_write)
+        return AiUserMemory(
+            guild_id=record.guild_id,
+            user_id=record.user_id,
+            affinity=clamped_affinity,
+            strikes=max(0, int(record.strikes)),
+            ignored_until=float(record.ignored_until),
+            last_mood=record.last_mood.strip() or "neutral",
+            facts=facts_capped,
+            interaction_count=max(0, int(record.interaction_count)),
+            updated_at=updated_ts,
+        )
+
+    async def get_ai_guild_config(self, guild_id: int) -> AiGuildConfig:
+        async with self.conn.execute(
+            """
+            SELECT support_channel_id, rules_channel_id, custom_lore,
+                   assignable_role_ids, proactive_channels_json
+            FROM ai_guild_config
+            WHERE guild_id = ?
+            LIMIT 1
+            """,
+            (guild_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            legacy_chans = await self.get_chat_channels(guild_id)
+            return AiGuildConfig(guild_id=guild_id, proactive_channels=legacy_chans)
+        return AiGuildConfig(
+            guild_id=guild_id,
+            support_channel_id=int(row[0]) if row[0] is not None else None,
+            rules_channel_id=int(row[1]) if row[1] is not None else None,
+            custom_lore=str(row[2] or ""),
+            assignable_role_ids=self._decode_int_list(str(row[3] or "[]")),
+            proactive_channels=self._decode_int_list(str(row[4] or "[]")),
+        )
+
+    async def upsert_ai_guild_config(
+        self,
+        guild_id: int,
+        *,
+        support_channel_id: int | None | object = _UNSET,
+        rules_channel_id: int | None | object = _UNSET,
+        custom_lore: str | object = _UNSET,
+        assignable_role_ids: list[int] | object = _UNSET,
+        proactive_channels: list[int] | object = _UNSET,
+    ) -> AiGuildConfig:
+        existing = await self.get_ai_guild_config(guild_id)
+        new_support = (
+            existing.support_channel_id
+            if support_channel_id is _UNSET
+            else support_channel_id
+        )
+        new_rules = (
+            existing.rules_channel_id
+            if rules_channel_id is _UNSET
+            else rules_channel_id
+        )
+        new_lore = (
+            existing.custom_lore if custom_lore is _UNSET else str(custom_lore).strip()[:800]
+        )
+        new_roles = (
+            existing.assignable_role_ids
+            if assignable_role_ids is _UNSET
+            else list(dict.fromkeys(int(r) for r in assignable_role_ids))  # type: ignore[union-attr]
+        )
+        new_proactive = (
+            existing.proactive_channels
+            if proactive_channels is _UNSET
+            else list(dict.fromkeys(int(c) for c in proactive_channels))  # type: ignore[union-attr]
+        )
+
+        async def _write(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                """
+                INSERT INTO ai_guild_config (
+                    guild_id, support_channel_id, rules_channel_id, custom_lore,
+                    assignable_role_ids, proactive_channels_json
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id) DO UPDATE SET
+                    support_channel_id      = excluded.support_channel_id,
+                    rules_channel_id        = excluded.rules_channel_id,
+                    custom_lore             = excluded.custom_lore,
+                    assignable_role_ids     = excluded.assignable_role_ids,
+                    proactive_channels_json = excluded.proactive_channels_json
+                """,
+                (
+                    guild_id,
+                    new_support,
+                    new_rules,
+                    new_lore,
+                    json.dumps(new_roles),
+                    json.dumps(new_proactive),
+                ),
+            )
+
+        await self.execute_write(_write)
+        return AiGuildConfig(
+            guild_id=guild_id,
+            support_channel_id=int(new_support) if new_support is not None else None,  # type: ignore[arg-type]
+            rules_channel_id=int(new_rules) if new_rules is not None else None,  # type: ignore[arg-type]
+            custom_lore=new_lore,
+            assignable_role_ids=new_roles,
+            proactive_channels=new_proactive,
+        )
+
+    async def get_all_ai_proactive_channels(self) -> list[tuple[int, int]]:
+        async with self.conn.execute(
+            "SELECT guild_id, proactive_channels_json FROM ai_guild_config"
+        ) as cursor:
+            rows = await cursor.fetchall()
+        pairs: list[tuple[int, int]] = []
+        seen_guilds: set[int] = set()
+        for gid, raw_json in rows:
+            g_int = int(gid)
+            seen_guilds.add(g_int)
+            for cid in self._decode_int_list(str(raw_json or "[]")):
+                pairs.append((g_int, cid))
+        for g_int, c_int in await self.get_all_chat_channels():
+            if g_int not in seen_guilds:
+                pairs.append((g_int, c_int))
+        return pairs
+
+    # ------------------------------------------------------------------
+    # Lightweight Name History Tracking
+    # ------------------------------------------------------------------
+
+    async def record_user_name_change(
+        self,
+        guild_id: int,
+        user_id: int,
+        old_name: str,
+        new_name: str,
+        kind: str,
+        *,
+        changed_at: int | None = None,
+        limit_per_user: int = 15,
+    ) -> None:
+        ts = int(changed_at if changed_at is not None else time.time())
+        clean_old = (old_name or "").strip()[:100]
+        clean_new = (new_name or "").strip()[:100]
+        clean_kind = (kind or "name").strip()[:32]
+        if clean_old == clean_new:
+            return
+
+        async def _write(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                """
+                INSERT INTO user_name_history (guild_id, user_id, old_name, new_name, kind, changed_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (guild_id, user_id, clean_old, clean_new, clean_kind, ts),
+            )
+            await conn.execute(
+                """
+                DELETE FROM user_name_history
+                WHERE user_id = ?
+                  AND id NOT IN (
+                      SELECT id FROM user_name_history
+                      WHERE user_id = ?
+                      ORDER BY changed_at DESC, id DESC
+                      LIMIT ?
+                  )
+                """,
+                (user_id, user_id, max(1, int(limit_per_user))),
+            )
+
+        await self.execute_write(_write)
+
+    async def get_user_name_history(
+        self,
+        user_id: int,
+        *,
+        guild_id: int | None = None,
+        limit: int = 15,
+    ) -> list[tuple[int, str, str, str, int]]:
+        """Return recent (guild_id, old_name, new_name, kind, changed_at) entries."""
+        capped = max(1, min(15, int(limit)))
+        if guild_id is not None:
+            sql = """
+                SELECT guild_id, old_name, new_name, kind, changed_at
+                FROM user_name_history
+                WHERE user_id = ? AND (guild_id = 0 OR guild_id = ?)
+                ORDER BY changed_at DESC, id DESC
+                LIMIT ?
+            """
+            params: tuple[Any, ...] = (user_id, guild_id, capped)
+        else:
+            sql = """
+                SELECT guild_id, old_name, new_name, kind, changed_at
+                FROM user_name_history
+                WHERE user_id = ?
+                ORDER BY changed_at DESC, id DESC
+                LIMIT ?
+            """
+            params = (user_id, capped)
+        async with self.conn.execute(sql, params) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            (int(r[0]), str(r[1]), str(r[2]), str(r[3]), int(r[4]))
+            for r in rows
+        ]
 
     # ------------------------------------------------------------------
     # Aggregate Snapshot
