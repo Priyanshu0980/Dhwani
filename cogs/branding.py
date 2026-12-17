@@ -117,6 +117,7 @@ _FONT_ALIASES: dict[str, str] = {
 
 DISPLAY_NAME_EFFECTS: dict[str, int] = {
     "Solid": 1,
+    "Gradient": 2,
     "Neon": 3,
     "Toon": 4,
     "Pop": 5,
@@ -125,6 +126,22 @@ DISPLAY_NAME_EFFECTS: dict[str, int] = {
     "Gummy": 8,
 }
 _EFFECT_ALIASES: dict[str, str] = {k.lower(): k for k in DISPLAY_NAME_EFFECTS}
+_FONT_NAMES_BY_ID: dict[int, str] = {v: k for k, v in DISPLAY_NAME_FONTS.items()}
+_EFFECT_NAMES_BY_ID: dict[int, str] = {v: k for k, v in DISPLAY_NAME_EFFECTS.items()}
+
+_RESET_TARGETS: dict[str, str] = {
+    "all": "all",
+    "name": "name",
+    "nick": "name",
+    "bio": "bio",
+    "avatar": "avatar",
+    "pfp": "avatar",
+    "banner": "banner",
+    "font": "font",
+    "fcolor": "fcolor",
+    "gcolor": "gcolor",
+    "color": "color",
+}
 
 
 class NitroFontConverter(app_commands.Transformer, commands.Converter[str]):
@@ -499,6 +516,62 @@ class BrandingCog(commands.Cog, name="Branding"):
             is_rl, msg = self._friendly_http_error(exc)
             return None, exc.status, is_rl, msg
 
+    async def _apply_display_name_style(
+        self,
+        guild_id: int,
+        font_id: int,
+        effect_id: int,
+        fcolor: str,
+        gcolor: str | None,
+    ) -> tuple[dict[str, Any] | None, int | None, bool, str | None, int]:
+        """Push flat Nitro Display Name Style fields via PATCH /guilds/{guild_id}/members/@me."""
+        f_match = HEX_COLOR_RE.match((fcolor or "#FFFFFF").strip())
+        f_norm = f"#{f_match.group(1).upper()}" if f_match else "#FFFFFF"
+        f_int = int(f_norm[1:], 16)
+
+        g_norm: str | None = None
+        if gcolor is not None and gcolor.strip():
+            g_match = HEX_COLOR_RE.match(gcolor.strip())
+            if g_match:
+                g_norm = f"#{g_match.group(1).upper()}"
+
+        if g_norm is not None and g_norm != f_norm:
+            applied_effect = 2
+            colors = [f_int, int(g_norm[1:], 16)]
+        else:
+            applied_effect = 1 if effect_id == 2 else effect_id
+            colors = [f_int]
+
+        payload = {
+            "display_name_font_id": font_id,
+            "display_name_effect_id": applied_effect,
+            "display_name_colors": colors,
+        }
+        data, status, is_rl, api_err = await self._patch_guild_member_me(guild_id, payload)
+        return data, status, is_rl, api_err, applied_effect
+
+    async def _verify_style_patch(
+        self,
+        ctx: commands.Context[DhwaniBot],
+        data: dict[str, Any] | None,
+        status: int | None,
+        is_rl: bool,
+        api_err: str | None,
+    ) -> bool:
+        if is_rl:
+            await send_neutral(ctx, "Rate Limited", api_err or RATE_LIMIT_GENERAL_MSG)
+            return False
+        if data is None:
+            if status in (400, 403):
+                await send_error(ctx, "Display Name Style Blocked", NITRO_STYLE_BLOCKED_MSG)
+            else:
+                await send_error(ctx, "Style Update Failed", api_err or NITRO_STYLE_BLOCKED_MSG)
+            return False
+        if data.get("display_name_styles") is None:
+            await send_error(ctx, "Display Name Style Blocked", NITRO_STYLE_BLOCKED_MSG)
+            return False
+        return True
+
     async def _resolve_processed_media(
         self,
         ctx: commands.Context[DhwaniBot],
@@ -617,6 +690,7 @@ class BrandingCog(commands.Cog, name="Branding"):
             return
 
         branding = await self.bot.db.get_branding(ctx.guild.id)
+        style = await self.bot.db.get_branding_style(ctx.guild.id)
         p = (await self.bot.db.get_prefixes_ordered(ctx.guild.id))[0]
         color_disp = (
             f"`#{branding.accent_color:06X}`"
@@ -624,16 +698,25 @@ class BrandingCog(commands.Cog, name="Branding"):
             else "Default (`#3498DB`)"
         )
         bio_disp = branding.bio or "Default"
+        font_name = _FONT_NAMES_BY_ID.get(style.font_id, "Default")
+        effect_name = _EFFECT_NAMES_BY_ID.get(style.effect_id, "Solid")
+        style_disp = (
+            f"{font_name} ({effect_name}) • `{style.fcolor}` → `{style.gcolor}`"
+            if style.gcolor
+            else f"{font_name} ({effect_name}) • `{style.fcolor}`"
+        )
 
         await send_info(
             ctx,
             f"{e('dw_info')} Server Branding — {ctx.guild.name}",
             (
                 f"`{p}branding name <text>` • `{p}branding avatar [url/file]` • `{p}branding banner [url/file]`\n"
-                f"`{p}branding bio <text>` • `{p}branding font <style> [effect] [color]` • `{p}branding color <hex>` • `{p}branding reset`"
+                f"`{p}branding bio <text>` • `{p}branding font <style> [effect] [color]` • `{p}branding color <hex>`\n"
+                f"`{p}branding fcolor <#hex>` • `{p}branding gcolor <#hex>` • `{p}branding reset [target]`"
             ),
             fields=[
                 ("Nickname", ctx.guild.me.display_name),
+                ("Display Style", style_disp),
                 ("Accent Color", color_disp),
                 ("Server Bio", bio_disp),
             ],
@@ -772,57 +855,134 @@ class BrandingCog(commands.Cog, name="Branding"):
     @commands.has_permissions(manage_guild=True)
     @app_commands.describe(
         font="Display Name Font choice.",
-        effect="Optional effect style (default: Solid).",
-        color="Optional #RRGGBB hex color (defaults to #312E81).",
+        effect="Optional effect style (preserves saved style or defaults to Solid).",
+        color="Optional #RRGGBB hex primary color (preserves saved color if omitted).",
     )
     async def brand_font(
         self,
         ctx: commands.Context[DhwaniBot],
         font: NitroFontConverter,
-        effect: NitroEffectConverter = "Solid",
+        effect: NitroEffectConverter | None = None,
         color: str | None = None,
     ) -> None:
         if not await self._require_admin(ctx) or ctx.guild is None:
             return
 
-        color_int = DEFAULT_INDIGO_RGB
+        style = await self.bot.db.get_branding_style(ctx.guild.id)
+        font_id = DISPLAY_NAME_FONTS[font]
+        effect_id = DISPLAY_NAME_EFFECTS[effect] if effect is not None else style.effect_id
+        fcolor = style.fcolor
+
         if color is not None:
             m1 = HEX_COLOR_RE.match(color.strip())
             if not m1:
                 await send_error(
                     ctx,
                     "Invalid Hex Color",
-                    "Provide a valid `#RRGGBB` hex color (e.g. `#312E81`).",
+                    "Provide a valid `#RRGGBB` hex color (e.g. `#FFFFFF`).",
                 )
                 return
-            color_int = int(m1.group(1), 16)
+            fcolor = f"#{m1.group(1).upper()}"
 
-        payload = {
-            "display_name_font_id": DISPLAY_NAME_FONTS[font],
-            "display_name_effect_id": DISPLAY_NAME_EFFECTS[effect],
-            "display_name_colors": [color_int],
-        }
-        data, status, is_rl, api_err = await self._patch_guild_member_me(
-            ctx.guild.id, payload
+        data, status, is_rl, api_err, applied_effect = await self._apply_display_name_style(
+            ctx.guild.id, font_id, effect_id, fcolor, style.gcolor
         )
-        if is_rl:
-            await send_neutral(ctx, "Rate Limited", api_err or RATE_LIMIT_GENERAL_MSG)
-            return
-        if data is None:
-            if status in (400, 403):
-                await send_error(ctx, "Display Name Style Blocked", NITRO_STYLE_BLOCKED_MSG)
-            else:
-                await send_error(ctx, "Font Update Failed", api_err or NITRO_STYLE_BLOCKED_MSG)
+        if not await self._verify_style_patch(ctx, data, status, is_rl, api_err):
             return
 
-        if data.get("display_name_styles") is None:
-            await send_error(ctx, "Display Name Style Blocked", NITRO_STYLE_BLOCKED_MSG)
-            return
-
+        await self.bot.db.upsert_branding_style(
+            ctx.guild.id,
+            font_id=font_id,
+            effect_id=applied_effect,
+            fcolor=fcolor,
+            gcolor=style.gcolor,
+        )
+        applied_name = _EFFECT_NAMES_BY_ID.get(applied_effect, "Solid")
         await send_success(
             ctx,
             f"{e('dw_success')} Display Name Style Updated",
-            f"Applied **{font}** (`{effect}`) in **{ctx.guild.name}**.",
+            f"Applied **{font}** (`{applied_name}`, `{fcolor}`) in **{ctx.guild.name}**.",
+        )
+
+    @brand_group.command(
+        name="fcolor",
+        description="Set Dhwani's primary display name color (#RRGGBB).",
+    )
+    @commands.has_permissions(manage_guild=True)
+    @app_commands.describe(hex_code="Primary #RRGGBB hex color (e.g. #FF5733 or FF5733).")
+    async def brand_fcolor(
+        self, ctx: commands.Context[DhwaniBot], hex_code: str
+    ) -> None:
+        if not await self._require_admin(ctx) or ctx.guild is None:
+            return
+
+        m1 = HEX_COLOR_RE.match(hex_code.strip())
+        if not m1:
+            await send_error(
+                ctx,
+                "Invalid Hex Color",
+                "Provide a valid `#RRGGBB` hex color (e.g. `#FF5733` or `FF5733`).",
+            )
+            return
+
+        new_fcolor = f"#{m1.group(1).upper()}"
+        style = await self.bot.db.get_branding_style(ctx.guild.id)
+        data, status, is_rl, api_err, applied_effect = await self._apply_display_name_style(
+            ctx.guild.id, style.font_id, style.effect_id, new_fcolor, style.gcolor
+        )
+        if not await self._verify_style_patch(ctx, data, status, is_rl, api_err):
+            return
+
+        await self.bot.db.upsert_branding_style(
+            ctx.guild.id,
+            effect_id=applied_effect,
+            fcolor=new_fcolor,
+        )
+        note = (
+            f"Primary font color set to `{new_fcolor}` (gradient with `{style.gcolor}`)."
+            if (style.gcolor and style.gcolor != new_fcolor)
+            else f"Primary font color set to `{new_fcolor}`."
+        )
+        await send_success(ctx, f"{e('dw_success')} Font Color Updated", note)
+
+    @brand_group.command(
+        name="gcolor",
+        description="Set Dhwani's secondary gradient display name color (#RRGGBB).",
+    )
+    @commands.has_permissions(manage_guild=True)
+    @app_commands.describe(hex_code="Secondary gradient #RRGGBB hex color (e.g. #33C1FF or 33C1FF).")
+    async def brand_gcolor(
+        self, ctx: commands.Context[DhwaniBot], hex_code: str
+    ) -> None:
+        if not await self._require_admin(ctx) or ctx.guild is None:
+            return
+
+        m1 = HEX_COLOR_RE.match(hex_code.strip())
+        if not m1:
+            await send_error(
+                ctx,
+                "Invalid Hex Color",
+                "Provide a valid `#RRGGBB` hex color (e.g. `#33C1FF` or `33C1FF`).",
+            )
+            return
+
+        new_gcolor = f"#{m1.group(1).upper()}"
+        style = await self.bot.db.get_branding_style(ctx.guild.id)
+        data, status, is_rl, api_err, applied_effect = await self._apply_display_name_style(
+            ctx.guild.id, style.font_id, 2, style.fcolor, new_gcolor
+        )
+        if not await self._verify_style_patch(ctx, data, status, is_rl, api_err):
+            return
+
+        await self.bot.db.upsert_branding_style(
+            ctx.guild.id,
+            effect_id=applied_effect,
+            gcolor=new_gcolor,
+        )
+        await send_success(
+            ctx,
+            f"{e('dw_success')} Gradient Color Updated",
+            f"Gradient set to `{style.fcolor}` → `{new_gcolor}`.",
         )
 
     @brand_group.command(
@@ -856,14 +1016,115 @@ class BrandingCog(commands.Cog, name="Branding"):
 
     @brand_group.command(
         name="reset",
-        description="Clear per-server name, avatar, banner, bio, font, and color back to defaults.",
+        description="Reset a specific branding setting (name, bio, avatar, banner, font, fcolor, gcolor, color) or all.",
     )
     @commands.has_permissions(manage_guild=True)
-    async def brand_reset(self, ctx: commands.Context[DhwaniBot]) -> None:
+    @app_commands.describe(target="What to reset (defaults to all).")
+    @app_commands.choices(
+        target=[
+            app_commands.Choice(name="All", value="all"),
+            app_commands.Choice(name="Name", value="name"),
+            app_commands.Choice(name="Bio", value="bio"),
+            app_commands.Choice(name="Avatar", value="avatar"),
+            app_commands.Choice(name="Banner", value="banner"),
+            app_commands.Choice(name="Font", value="font"),
+            app_commands.Choice(name="Primary Font Color (fcolor)", value="fcolor"),
+            app_commands.Choice(name="Gradient Color (gcolor)", value="gcolor"),
+            app_commands.Choice(name="Both Font Colors (color)", value="color"),
+        ]
+    )
+    async def brand_reset(
+        self, ctx: commands.Context[DhwaniBot], target: str = "all"
+    ) -> None:
         if not await self._require_admin(ctx) or ctx.guild is None:
             return
-        await ctx.defer()
 
+        canonical = _RESET_TARGETS.get(target.strip().lower())
+        if canonical is None:
+            await send_error(
+                ctx,
+                "Invalid Reset Target",
+                "Choose one of: `all`, `name`, `bio`, `avatar` (`pfp`), `banner`, `font`, `fcolor`, `gcolor`, `color`.",
+            )
+            return
+
+        await ctx.defer()
+        guild_id = ctx.guild.id
+
+        if canonical == "name":
+            try:
+                await ctx.guild.me.edit(
+                    nick=None,
+                    reason=f"Per-server nickname reset by {ctx.author}",
+                )
+            except discord.HTTPException as exc:
+                is_rl, msg = self._friendly_http_error(exc)
+                await send_neutral(ctx, "Reset Failed", msg)
+                return
+            await send_success(ctx, f"{e('dw_success')} Branding Reset", "Reset server nickname.")
+            return
+
+        if canonical in {"avatar", "banner"}:
+            kwargs = {"avatar": None} if canonical == "avatar" else {"banner": None}
+            try:
+                await ctx.guild.me.edit(
+                    **kwargs,  # type: ignore[arg-type]
+                    reason=f"Per-server {canonical} reset by {ctx.author}",
+                )
+            except discord.HTTPException as exc:
+                _, msg = self._friendly_http_error(exc)
+                await send_neutral(ctx, "Reset Failed", msg)
+                return
+            await send_success(
+                ctx, f"{e('dw_success')} Branding Reset", f"Reset server {canonical}."
+            )
+            return
+
+        if canonical == "bio":
+            data, _, is_rl, api_err = await self._patch_guild_member_me(guild_id, {"bio": ""})
+            if is_rl or data is None:
+                await send_neutral(ctx, "Reset Failed", api_err or "Could not reset server bio.")
+                return
+            await self.bot.db.set_branding_field(guild_id, bio=None)
+            await send_success(ctx, f"{e('dw_success')} Branding Reset", "Reset server bio.")
+            return
+
+        if canonical in {"font", "fcolor", "gcolor", "color"}:
+            style = await self.bot.db.get_branding_style(guild_id)
+            new_font = 11 if canonical == "font" else style.font_id
+            new_fcolor = "#FFFFFF" if canonical in {"fcolor", "color"} else style.fcolor
+            new_gcolor = None if canonical in {"gcolor", "color"} else style.gcolor
+            new_effect = (
+                1
+                if (canonical in {"gcolor", "color"} and style.effect_id == 2)
+                else style.effect_id
+            )
+
+            data, status, is_rl, api_err, applied_effect = await self._apply_display_name_style(
+                guild_id, new_font, new_effect, new_fcolor, new_gcolor
+            )
+            if not await self._verify_style_patch(ctx, data, status, is_rl, api_err):
+                return
+
+            await self.bot.db.upsert_branding_style(
+                guild_id,
+                font_id=new_font,
+                effect_id=applied_effect,
+                fcolor=new_fcolor,
+                gcolor=new_gcolor,
+            )
+            summary_map = {
+                "font": "Reset display name font to **Default**.",
+                "fcolor": "Reset primary font color to `#FFFFFF`.",
+                "gcolor": "Cleared secondary gradient color (reverted to primary color).",
+                "color": "Reset font colors to single-color `#FFFFFF`.",
+            }
+            await send_success(
+                ctx, f"{e('dw_success')} Branding Reset", summary_map[canonical]
+            )
+            return
+
+        # canonical == "all"
         rate_limit_msg: str | None = None
         err_msg: str | None = None
 
@@ -890,12 +1151,13 @@ class BrandingCog(commands.Cog, name="Branding"):
             },
         ):
             _d, _st, is_rl_x, x_err = await self._patch_guild_member_me(
-                ctx.guild.id, extra_payload
+                guild_id, extra_payload
             )
             if is_rl_x and rate_limit_msg is None:
                 rate_limit_msg = x_err
 
-        await self.bot.db.reset_branding(ctx.guild.id)
+        await self.bot.db.reset_branding(guild_id)
+        await self.bot.db.reset_branding_style(guild_id)
 
         if rate_limit_msg:
             await send_neutral(ctx, "Partial Reset", rate_limit_msg)
@@ -907,7 +1169,7 @@ class BrandingCog(commands.Cog, name="Branding"):
         await send_success(
             ctx,
             f"{e('dw_success')} Branding Reset",
-            f"Restored Dhwani's default branding in **{ctx.guild.name}**.",
+            f"Restored all branding defaults in **{ctx.guild.name}**.",
         )
 
 

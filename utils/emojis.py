@@ -24,6 +24,7 @@ EMOJI_FALLBACKS: dict[str, str] = {
     "dw_shield": "🛡️",
     "dw_case": "📁",
     "dw_dot": "•",
+    "dw_ping": "🏓",
     # Music module
     "dw_music_now_playing": "🎵",
     "dw_music_play": "▶️",

@@ -20,7 +20,7 @@ from discord.ext import commands
 
 from utils.embeds import COLOR_INFO, error_embed, send_card, send_error, send_info
 from utils.emojis import get_emoji
-from utils.resolvers import StrictMember
+from utils.resolvers import FlexibleMember, StrictMember
 
 if TYPE_CHECKING:
     from main import DhwaniBot
@@ -907,64 +907,69 @@ class FunCog(commands.Cog, name="Fun"):
 
     @commands.hybrid_command(
         name="ship",
-        description="Generate a 16:9 compatibility card between you and another member.",
+        description="Generate a 16:9 compatibility card between two members.",
     )
     @commands.guild_only()
     @commands.cooldown(1, 3.0, commands.BucketType.user)
     @app_commands.checks.cooldown(1, 3.0, key=lambda i: i.user.id)
-    @app_commands.describe(member="Member to ship with (picks randomly if omitted).")
+    @app_commands.describe(
+        user1="First member (ships with you if second member is omitted).",
+        user2="Optional second member to ship with the first member.",
+    )
     async def ship_cmd(
         self,
         ctx: commands.Context[DhwaniBot],
-        member: StrictMember = None,  # type: ignore[assignment]
+        user1: FlexibleMember = None,  # type: ignore[assignment]
+        user2: FlexibleMember = None,  # type: ignore[assignment]
     ) -> None:
         if ctx.guild is None:
             return
         ship_icon = get_emoji("fun_ship", guild=ctx.guild)
 
-        if member is not None:
-            if member.id == ctx.author.id:
-                if ctx.command is not None:
-                    ctx.command.reset_cooldown(ctx)
-                await send_error(
-                    ctx,
-                    f"{ship_icon} Self-Ship Blocked",
-                    "You cannot ship yourself!",
-                )
-                return
-            target = member
+        if user1 is None:
+            if ctx.command is not None:
+                ctx.command.reset_cooldown(ctx)
+            await send_error(
+                ctx,
+                f"{ship_icon} Invalid Usage",
+                "Usage: `?ship <@user1> [@user2]`",
+            )
+            return
+
+        if user2 is None:
+            target1 = ctx.author
+            target2 = user1
         else:
-            candidates = [
-                m
-                for m in ctx.guild.members
-                if not m.bot and m.id != ctx.author.id
-            ]
-            if not candidates:
-                if ctx.command is not None:
-                    ctx.command.reset_cooldown(ctx)
-                await send_error(
-                    ctx,
-                    f"{ship_icon} No Match Available",
-                    "Could not find another non-bot member in this server to ship you with.",
-                )
-                return
-            target = random.choice(candidates)
+            target1 = user1
+            target2 = user2
+
+        if target1.id == target2.id:
+            if ctx.command is not None:
+                ctx.command.reset_cooldown(ctx)
+            msg = (
+                "You cannot ship yourself!"
+                if target1.id == ctx.author.id
+                else "You cannot ship someone with themselves!"
+            )
+            await send_error(ctx, f"{ship_icon} Self-Ship Blocked", msg)
+            return
 
         await ctx.defer()
-        pct = random.randint(0, 100)
-        author_avatar, target_avatar = await asyncio.gather(
-            _read_avatar_bytes(ctx.author),
-            _read_avatar_bytes(target),
+        pair = (min(target1.id, target2.id), max(target1.id, target2.id))
+        pct = random.Random(f"dhwani-ship:{pair[0]}:{pair[1]}").randint(0, 100)
+        av1, av2 = await asyncio.gather(
+            _read_avatar_bytes(target1),
+            _read_avatar_bytes(target2),
         )
 
         buf = await asyncio.to_thread(
             _render_ship_image,
-            author_name=ctx.author.display_name,
-            author_fallback=ctx.author.name,
-            target_name=target.display_name,
-            target_fallback=target.name,
-            author_avatar_bytes=author_avatar,
-            target_avatar_bytes=target_avatar,
+            author_name=target1.display_name,
+            author_fallback=target1.name,
+            target_name=target2.display_name,
+            target_fallback=target2.name,
+            author_avatar_bytes=av1,
+            target_avatar_bytes=av2,
             pct=pct,
         )
         await ctx.send(

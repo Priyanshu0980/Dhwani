@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -491,6 +492,28 @@ class ServerInfoView(discord.ui.LayoutView):
         self.add_item(container)
 
 
+class ServerAssetView(discord.ui.LayoutView):
+    """Compact dark Components V2 card for ?server banner / ?server avatar."""
+
+    def __init__(self, *, title: str, asset_url: str) -> None:
+        super().__init__(timeout=None)
+        items: list[discord.ui.Item[ServerAssetView]] = [
+            discord.ui.TextDisplay(f"### {title}"),
+        ]
+        if HAS_MEDIA_GALLERY:
+            items.append(discord.ui.MediaGallery(discord.MediaGalleryItem(asset_url)))
+        items.append(
+            discord.ui.ActionRow(
+                discord.ui.Button(
+                    label="Open Original",
+                    style=discord.ButtonStyle.link,
+                    url=asset_url,
+                )
+            )
+        )
+        self.add_item(discord.ui.Container(*items, accent_color=_CARD_DARK_ACCENT))
+
+
 class UtilityCog(commands.Cog, name="Utility"):
     """Server utility commands such as nickname management."""
 
@@ -948,6 +971,99 @@ class UtilityCog(commands.Cog, name="Utility"):
             owner_name=owner_name,
         )
         await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
+
+    @commands.hybrid_command(
+        name="ping",
+        description="Check Dhwani's WebSocket, API, and database latency.",
+    )
+    async def ping_cmd(self, ctx: commands.Context[DhwaniBot]) -> None:
+        raw_lat = self.bot.latency
+        ws_ms = 0 if (raw_lat != raw_lat) else round(raw_lat * 1000)
+
+        db_t0 = time.perf_counter()
+        async with self.bot.db.conn.execute("SELECT 1") as cursor:
+            await cursor.fetchone()
+        db_ms = (time.perf_counter() - db_t0) * 1000.0
+
+        api_t0 = time.perf_counter()
+        msg = await ctx.send(
+            "Measuring...",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        api_ms = round((time.perf_counter() - api_t0) * 1000)
+
+        ping_icon = e("dw_ping", "🏓")
+        await msg.edit(
+            content=(
+                f"{ping_icon} Pong! Websocket **{ws_ms}ms** | "
+                f"API **{api_ms}ms** | Database **{db_ms:.2f}ms**"
+            ),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @commands.hybrid_group(
+        name="server",
+        description="Inspect server assets like the server banner or icon.",
+        invoke_without_command=True,
+    )
+    @commands.guild_only()
+    async def server_group(self, ctx: commands.Context[DhwaniBot]) -> None:
+        if ctx.invoked_subcommand is not None:
+            return
+        await send_info(
+            ctx,
+            f"{e('dw_info')} Server Assets",
+            "Use `?server banner` or `?server avatar` (`?server icon`).",
+        )
+
+    @server_group.command(
+        name="banner",
+        description="Show the server's banner in full resolution.",
+    )
+    @commands.guild_only()
+    async def server_banner_asset_cmd(self, ctx: commands.Context[DhwaniBot]) -> None:
+        if ctx.guild is None:
+            return
+        if ctx.guild.banner is None:
+            await send_info(
+                ctx,
+                "Server Banner",
+                "This server doesn't have a banner set (requires **Boost Level 2** to configure).",
+            )
+            return
+        url = ctx.guild.banner.with_size(1024).url
+        await ctx.send(
+            view=ServerAssetView(
+                title=f"{ctx.guild.name} — Server Banner",
+                asset_url=url,
+            ),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @server_group.command(
+        name="avatar",
+        aliases=["icon"],
+        description="Show the server's icon/avatar in full resolution.",
+    )
+    @commands.guild_only()
+    async def server_icon_asset_cmd(self, ctx: commands.Context[DhwaniBot]) -> None:
+        if ctx.guild is None:
+            return
+        if ctx.guild.icon is None:
+            await send_info(
+                ctx,
+                "Server Icon",
+                "This server doesn't have an icon/avatar set.",
+            )
+            return
+        url = ctx.guild.icon.with_size(1024).url
+        await ctx.send(
+            view=ServerAssetView(
+                title=f"{ctx.guild.name} — Server Icon",
+                asset_url=url,
+            ),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     @commands.command(
         name="sync",

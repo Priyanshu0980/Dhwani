@@ -90,6 +90,17 @@ class GuildBranding:
 
 
 @dataclass(frozen=True, slots=True)
+class GuildBrandingStyle:
+    """Per-guild persisted Display Name Style font, effect, and hex colors."""
+
+    guild_id: int
+    font_id: int = 11
+    effect_id: int = 1
+    fcolor: str = "#FFFFFF"
+    gcolor: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class BoundRoleEntry:
     """Represents a Mod role or Binded role with its lowercase alias."""
 
@@ -572,6 +583,14 @@ class Database:
                 accent_color INTEGER DEFAULT NULL,
                 footer_text  TEXT DEFAULT NULL,
                 bio          TEXT DEFAULT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS guild_branding_style (
+                guild_id  INTEGER PRIMARY KEY,
+                font_id   INTEGER NOT NULL DEFAULT 11,
+                effect_id INTEGER NOT NULL DEFAULT 1,
+                fcolor    TEXT NOT NULL DEFAULT '#FFFFFF',
+                gcolor    TEXT DEFAULT NULL
             );
 
             CREATE TABLE IF NOT EXISTS vc_punishments (
@@ -1879,11 +1898,82 @@ class Database:
         return updated
 
     async def reset_branding(self, guild_id: int) -> None:
-        await self.conn.execute(
-            "DELETE FROM guild_branding WHERE guild_id = ?", (guild_id,)
-        )
-        await self.conn.commit()
+        async def _write(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                "DELETE FROM guild_branding WHERE guild_id = ?", (guild_id,)
+            )
+
+        await self.execute_write(_write)
         self._branding_cache.pop(guild_id, None)
+
+    async def get_branding_style(self, guild_id: int) -> GuildBrandingStyle:
+        async with self.conn.execute(
+            """
+            SELECT font_id, effect_id, fcolor, gcolor
+            FROM guild_branding_style
+            WHERE guild_id = ?
+            LIMIT 1
+            """,
+            (guild_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            return GuildBrandingStyle(guild_id=guild_id)
+        return GuildBrandingStyle(
+            guild_id=guild_id,
+            font_id=int(row[0]) if row[0] is not None else 11,
+            effect_id=int(row[1]) if row[1] is not None else 1,
+            fcolor=str(row[2] or "#FFFFFF"),
+            gcolor=str(row[3]) if row[3] is not None else None,
+        )
+
+    async def upsert_branding_style(
+        self,
+        guild_id: int,
+        *,
+        font_id: int | object = _UNSET,
+        effect_id: int | object = _UNSET,
+        fcolor: str | object = _UNSET,
+        gcolor: str | None | object = _UNSET,
+    ) -> GuildBrandingStyle:
+        current = await self.get_branding_style(guild_id)
+        new_font = current.font_id if font_id is _UNSET else int(font_id)  # type: ignore[arg-type]
+        new_effect = current.effect_id if effect_id is _UNSET else int(effect_id)  # type: ignore[arg-type]
+        new_fcolor = current.fcolor if fcolor is _UNSET else str(fcolor)
+        new_gcolor: str | None = (
+            current.gcolor if gcolor is _UNSET else (str(gcolor) if gcolor is not None else None)
+        )
+
+        async def _write(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                """
+                INSERT INTO guild_branding_style (guild_id, font_id, effect_id, fcolor, gcolor)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id) DO UPDATE SET
+                    font_id   = excluded.font_id,
+                    effect_id = excluded.effect_id,
+                    fcolor    = excluded.fcolor,
+                    gcolor    = excluded.gcolor
+                """,
+                (guild_id, new_font, new_effect, new_fcolor, new_gcolor),
+            )
+
+        await self.execute_write(_write)
+        return GuildBrandingStyle(
+            guild_id=guild_id,
+            font_id=new_font,
+            effect_id=new_effect,
+            fcolor=new_fcolor,
+            gcolor=new_gcolor,
+        )
+
+    async def reset_branding_style(self, guild_id: int) -> None:
+        async def _write(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                "DELETE FROM guild_branding_style WHERE guild_id = ?", (guild_id,)
+            )
+
+        await self.execute_write(_write)
 
     # ------------------------------------------------------------------
     # Voice Channel Punishments (Mute / Deafen / Ban)

@@ -144,8 +144,9 @@ HELP_MODULES: tuple[HelpModule, ...] = (
         commands_template=(
             "`{p}branding` (`{p}brand`) — View current per-server branding settings\n"
             "`{p}branding name <text>` • `{p}branding font <font> [effect] [color]`\n"
+            "`{p}branding fcolor <#hex>` • `{p}branding gcolor <#hex>` • `{p}branding color <hex>`\n"
             "`{p}branding avatar <url/file>` (`pfp`) • `{p}branding banner <url/file>`\n"
-            "`{p}branding bio <text>` • `{p}branding color <hex>` • `{p}branding reset`"
+            "`{p}branding bio <text>` • `{p}branding reset [target]`"
         ),
     ),
     HelpModule(
@@ -154,7 +155,7 @@ HELP_MODULES: tuple[HelpModule, ...] = (
         label="Fun",
         aliases=("fun", "gay", "lesbian", "pp", "ship", "quote"),
         commands_template=(
-            "`{p}ship [@user]` — 16:9 compatibility card between two members\n"
+            "`{p}ship <@user1> [@user2]` — 16:9 compatibility card for 1 or 2 members\n"
             "`{p}quote <message>` — Custom 16:9 quote graphic (reply supported)\n"
             "`{p}gay [@user]` — Check gaydar percentage (0–100%)\n"
             "`{p}lesbian [@user]` — Check lesbian percentage (0–100%)\n"
@@ -165,15 +166,16 @@ HELP_MODULES: tuple[HelpModule, ...] = (
         key="utility",
         emoji="🔧",
         label="Utility",
-        aliases=("utility", "util", "utils", "nick", "afk", "userinfo", "ui", "whois", "serverinfo", "si"),
+        aliases=("utility", "util", "utils", "nick", "afk", "userinfo", "ui", "whois", "serverinfo", "si", "server"),
         commands_template=(
             "`{p}userinfo [@user/id]` (`{p}ui`, `{p}whois`) — Inspect profile, permissions, names & avatar\n"
             "`{p}serverinfo` (`{p}si`) — View server stats, tag usage, channels & assets\n"
+            "`{p}server banner` • `{p}server avatar` (`{p}server icon`) — Full-res server assets\n"
             "`{p}nick [@user] [name/reset]` — Change or reset nicknames\n"
             "`{p}afk [reason]` — Set AFK status with mention tracking\n"
             "`{p}avatar [@user]` (`{p}av`) • `{p}banner [@user]`\n"
             "`{p}serveravatar [@user]` (`{p}sav`) • `{p}serverbanner [@user]` (`{p}sbanner`)\n"
-            "`{p}ping` — Check bot WebSocket latency"
+            "`{p}ping` — Check Websocket, API, and database latency"
         ),
     ),
 )

@@ -129,13 +129,7 @@ class DhwaniBot(commands.Bot):
         )
 
     def _register_core_commands(self) -> None:
-        @self.hybrid_command(
-            name="ping",
-            description="Check Dhwani's WebSocket latency.",
-        )
-        async def ping_command(ctx: commands.Context[DhwaniBot]) -> None:
-            latency_ms = round(self.latency * 1000)
-            await ctx.send(f"Pong! {latency_ms}ms")
+        return None
 
     async def set_default_presence(self) -> None:
         """Set Dhwani's default listening status."""

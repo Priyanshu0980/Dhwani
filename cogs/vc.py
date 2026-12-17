@@ -355,6 +355,7 @@ class VcCog(commands.Cog, name="VC"):
         _vc_db = bot.db
         # (guild_id, user_id) -> (end_time_epoch, task)
         self._active_bombs: dict[tuple[int, int], tuple[float, asyncio.Task[None]]] = {}
+        self._bg_tasks: set[asyncio.Task[None]] = set()
 
     async def cog_load(self) -> None:
         global _vc_db
@@ -370,6 +371,24 @@ class VcCog(commands.Cog, name="VC"):
         for _, task in list(self._active_bombs.values()):
             task.cancel()
         self._active_bombs.clear()
+        for bg in list(self._bg_tasks):
+            bg.cancel()
+        self._bg_tasks.clear()
+
+    def _spawn_bg(self, coro: Any) -> asyncio.Task[None]:
+        task: asyncio.Task[None] = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+
+        def _cleanup(done: asyncio.Task[None]) -> None:
+            self._bg_tasks.discard(done)
+            if done.cancelled():
+                return
+            exc = done.exception()
+            if exc is not None:
+                logger.warning("Background VC task failed: %s", exc, exc_info=exc)
+
+        task.add_done_callback(_cleanup)
+        return task
 
     # ------------------------------------------------------------------
     # Hierarchy & Permission Checks
@@ -1004,7 +1023,8 @@ class VcCog(commands.Cog, name="VC"):
             return
         assert isinstance(ctx.author, discord.Member)
 
-        ok, block_reason = await self._can_target_member(ctx.guild, ctx.author, member)
+        target = ctx.guild.get_member(member.id) or member
+        ok, block_reason = await self._can_target_member(ctx.guild, ctx.author, target)
         if not ok:
             await send_error(ctx, "Action Blocked", block_reason or "Cannot target member.")
             return
@@ -1014,41 +1034,47 @@ class VcCog(commands.Cog, name="VC"):
 
         secs, duration_label, clean_reason = _split_duration_and_reason(duration, reason)
         expires_at = int(time.time()) + secs if secs is not None else None
+        in_vc = target.voice is not None and target.voice.channel is not None
 
-        await self.bot.db.upsert_vc_punishment(
-            ctx.guild.id,
-            member.id,
-            "mute",
-            expires_at,
-            clean_reason,
-            ctx.author.id,
-            pending_revert=0,
-        )
-        await self.bot.db.add_vc_punishment_history(
-            ctx.guild.id,
-            member.id,
-            "mute",
-            ctx.author.id,
-            duration_label or "Indefinite",
-            clean_reason,
-        )
-
-        in_vc = member.voice is not None and member.voice.channel is not None
         if in_vc:
             try:
-                await member.edit(mute=True, reason=f"vcmute by {ctx.author}: {clean_reason}")
+                await target.edit(mute=True, reason=f"vcmute by {ctx.author}: {clean_reason}")
             except discord.HTTPException as exc:
-                await send_error(ctx, "VC Mute Failed", f"Could not mute {member.mention}: {exc}")
+                await send_error(ctx, "VC Mute Failed", f"Could not mute {target.mention}: {exc}")
                 return
 
-        case_id = await self._record_vc_case(
-            guild=ctx.guild,
-            action_type="vcmute",
-            target=member,
-            actor=ctx.author,
-            duration=duration_label or "Indefinite",
-            reason=clean_reason,
-        )
+        guild = ctx.guild
+        actor = ctx.author
+
+        async def _persist_and_log() -> None:
+            await self.bot.db.upsert_vc_punishment(
+                guild.id,
+                target.id,
+                "mute",
+                expires_at,
+                clean_reason,
+                actor.id,
+                pending_revert=0,
+            )
+            await self.bot.db.add_vc_punishment_history(
+                guild.id,
+                target.id,
+                "mute",
+                actor.id,
+                duration_label or "Indefinite",
+                clean_reason,
+            )
+            await self._record_vc_case(
+                guild=guild,
+                action_type="vcmute",
+                target=target,
+                actor=actor,
+                duration=duration_label or "Indefinite",
+                reason=clean_reason,
+            )
+
+        self._spawn_bg(_persist_and_log())
+
         note = (
             "Applied immediately in VC."
             if in_vc
@@ -1057,7 +1083,7 @@ class VcCog(commands.Cog, name="VC"):
         await send_success(
             ctx,
             "VC Mute Applied",
-            f"Server-muted {member.mention}.\n**Case ID:** `{case_id}`\n**Expires:** {_format_expiry(expires_at)}\n**Reason:** {clean_reason}\n{note}",
+            f"Server-muted {target.mention}.\n**Expires:** {_format_expiry(expires_at)}\n**Reason:** {clean_reason}\n{note}",
         )
 
     @commands.hybrid_command(
@@ -1079,7 +1105,8 @@ class VcCog(commands.Cog, name="VC"):
             return
         assert isinstance(ctx.author, discord.Member)
 
-        ok, block_reason = await self._can_target_member(ctx.guild, ctx.author, member)
+        target = ctx.guild.get_member(member.id) or member
+        ok, block_reason = await self._can_target_member(ctx.guild, ctx.author, target)
         if not ok:
             await send_error(ctx, "Action Blocked", block_reason or "Cannot target member.")
             return
@@ -1088,37 +1115,47 @@ class VcCog(commands.Cog, name="VC"):
             return
 
         clean_reason = reason.strip()[:200] or "No reason provided"
-        if member.voice is not None and member.voice.channel is not None:
+        in_vc = target.voice is not None and target.voice.channel is not None
+        if in_vc:
             try:
-                await member.edit(mute=False, reason=f"vcunmute by {ctx.author}: {clean_reason}")
+                await target.edit(mute=False, reason=f"vcunmute by {ctx.author}: {clean_reason}")
             except discord.HTTPException as exc:
-                await send_error(ctx, "VC Unmute Failed", f"Could not unmute {member.mention}: {exc}")
+                await send_error(ctx, "VC Unmute Failed", f"Could not unmute {target.mention}: {exc}")
                 return
-            await self.bot.db.delete_vc_punishment(ctx.guild.id, member.id, "mute")
             note = "Unmuted immediately in VC."
         else:
-            existing = await self.bot.db.get_vc_punishment(ctx.guild.id, member.id, "mute")
-            if existing is not None:
-                await self.bot.db.mark_vc_punishment_pending_revert(
-                    ctx.guild.id, member.id, "mute"
-                )
             note = "The member is currently not connected to a voice channel. This will take effect once they join."
 
-        await self.bot.db.add_vc_punishment_history(
-            ctx.guild.id, member.id, "unmute", ctx.author.id, None, clean_reason
-        )
-        case_id = await self._record_vc_case(
-            guild=ctx.guild,
-            action_type="vcunmute",
-            target=member,
-            actor=ctx.author,
-            duration=None,
-            reason=clean_reason,
-        )
+        guild = ctx.guild
+        actor = ctx.author
+
+        async def _persist_and_log() -> None:
+            if in_vc:
+                await self.bot.db.delete_vc_punishment(guild.id, target.id, "mute")
+            else:
+                existing = await self.bot.db.get_vc_punishment(guild.id, target.id, "mute")
+                if existing is not None:
+                    await self.bot.db.mark_vc_punishment_pending_revert(
+                        guild.id, target.id, "mute"
+                    )
+            await self.bot.db.add_vc_punishment_history(
+                guild.id, target.id, "unmute", actor.id, None, clean_reason
+            )
+            await self._record_vc_case(
+                guild=guild,
+                action_type="vcunmute",
+                target=target,
+                actor=actor,
+                duration=None,
+                reason=clean_reason,
+            )
+
+        self._spawn_bg(_persist_and_log())
+
         await send_success(
             ctx,
             "VC Mute Lifted",
-            f"Removed VC mute for {member.mention}.\n**Case ID:** `{case_id}`\n**Reason:** {clean_reason}\n{note}",
+            f"Removed VC mute for {target.mention}.\n**Reason:** {clean_reason}\n{note}",
         )
 
     @commands.hybrid_command(
